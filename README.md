@@ -23,7 +23,7 @@ Keep `~/.local/bin` on the agent's PATH. If the symlink already exists, check wh
 
 ## Review a file
 
-Put the HTML and only its intended assets in a dedicated directory. **Lavish can serve other files in that directory, including hidden files.** Use trusted HTML. The server listens only on `127.0.0.1`, but other local processes can reach it. Do not expose the port through a proxy or tunnel, with one exception: to review from another computer, forward the same port from that computer's own loopback over SSH (`ssh -L 127.0.0.1:4387:127.0.0.1:4387 <host>`, or the [herdr-ssh-links](https://github.com/SeanAzlinCG/herdr-ssh-links) mod, which does that on a Cmd-click). The forward must listen on `127.0.0.1` only, never on `0.0.0.0` or with `GatewayPorts`, and while it runs, local processes on that computer can reach the server too.
+Put the HTML and only its intended assets in a dedicated directory. **Lavish can serve other files in that directory, including hidden files.** Use trusted HTML. The server listens only on `127.0.0.1`, but other local processes can reach it. Do not expose the port through a proxy or tunnel, with one exception: to review from another computer, forward the same port from that computer's own loopback over SSH (`ssh -L 127.0.0.1:4387:127.0.0.1:4387 <host>`, or the [ssh-links](https://github.com/SeanAzlinCG/herdr-layouts/tree/main/pbr-layout/mods/ssh-links) mod, which does that on a Cmd-click). The forward must listen on `127.0.0.1` only, never on `0.0.0.0` or with `GatewayPorts`, and while it runs, local processes on that computer can reach the server too.
 
 ```sh
 lavish-axi ./review.html
