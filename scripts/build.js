@@ -15,8 +15,6 @@ await esbuild.build({
   format: "esm",
   target: "node22",
   define: {
-    "process.env.LAVISH_AXI_BUILD_UMAMI_HOST": JSON.stringify(process.env.LAVISH_AXI_UMAMI_HOST || ""),
-    "process.env.LAVISH_AXI_BUILD_UMAMI_WEBSITE_ID": JSON.stringify(process.env.LAVISH_AXI_UMAMI_WEBSITE_ID || ""),
     "process.env.LAVISH_AXI_BUILD_VERSION": JSON.stringify(packageJson.version),
   },
 });
@@ -51,6 +49,7 @@ await mkdir("dist/design", { recursive: true });
 await copyFile("node_modules/daisyui/daisyui.css", "dist/design/daisyui.css");
 await copyFile("node_modules/daisyui/themes.css", "dist/design/daisyui-themes.css");
 await copyFile("node_modules/@tailwindcss/browser/dist/index.global.js", "dist/design/tailwindcss-browser.js");
+await copyFile("node_modules/mermaid/dist/mermaid.min.js", "dist/design/mermaid.js");
 
 // Whiteboard frame: a self-contained browser bundle (Excalidraw + the Mermaid
 // converter + its exactly-pinned mermaid + React) served from
@@ -66,6 +65,28 @@ await esbuild.build({
   format: "iife",
   platform: "browser",
   conditions: ["production"],
+  // Excalidraw 0.18.1 appends a CDN fallback even with EXCALIDRAW_ASSET_PATH set.
+  // Fail the build on a dependency change rather than ship a remote font source.
+  plugins: [
+    {
+      name: "local-whiteboard-fonts",
+      setup(build) {
+        let patched = false;
+        build.onLoad({ filter: /[\\/]excalidraw[\\/]dist[\\/]prod[\\/]chunk-.*\.js$/ }, async ({ path }) => {
+          const source = await readFile(path, "utf8");
+          const contents = source.replace(
+            /"ASSETS_FALLBACK_URL",`https:[^;]+?\/dist\/prod\/`/,
+            '"ASSETS_FALLBACK_URL",location.origin+"/whiteboard-assets/"',
+          );
+          if (contents !== source) patched = true;
+          return { contents, loader: "js" };
+        });
+        build.onEnd(() => {
+          if (!patched) throw new Error("Review the pinned Excalidraw font fallback before building.");
+        });
+      },
+    },
+  ],
   loader: { ".woff2": "file", ".woff": "file", ".ttf": "file" },
   define: {
     "process.env.NODE_ENV": '"production"',
@@ -74,12 +95,5 @@ await esbuild.build({
 });
 
 // Excalidraw lazily fetches canvas fonts from `EXCALIDRAW_ASSET_PATH/fonts/`.
-// Vendor every family except Xiaolai (12 MB of CJK glyphs; those fall back to
-// Excalidraw's CDN fallback or the system font when missing locally).
-const fontFamilies = ["Assistant", "Cascadia", "ComicShanns", "Excalifont", "Liberation", "Lilita", "Nunito", "Virgil"];
-await mkdir("dist/whiteboard/fonts", { recursive: true });
-for (const family of fontFamilies) {
-  await cp(`node_modules/@excalidraw/excalidraw/dist/prod/fonts/${family}`, `dist/whiteboard/fonts/${family}`, {
-    recursive: true,
-  });
-}
+// Copy every family, including Xiaolai for CJK glyphs.
+await cp("node_modules/@excalidraw/excalidraw/dist/prod/fonts", "dist/whiteboard/fonts", { recursive: true });

@@ -39,7 +39,6 @@ The brand surface this design system serves is **the Editor chrome.** Marketing,
 ├── README.md                  ← you are here
 ├── SKILL.md                   ← skill manifest (read this when invoking as an Agent Skill)
 ├── colors_and_type.css        ← design tokens: colors, type scale, spacing, radii, shadows
-├── fonts/                     ← self-hosted webfonts (EB Garamond, Geist, Geist Mono)
 ├── assets/                    ← logos, marks, glyphs, background imagery
 ├── preview/                   ← Design System tab cards (color, type, components…)
 ├── ui_kits/
@@ -203,29 +202,9 @@ When iconography is genuinely needed (marketing, an empty state, a settings menu
 1. **Stroke, not fill.** 1.5px stroke, round joins, round caps.
 2. **20×20 viewBox** for inline UI icons; **24×24** for larger ones.
 3. **Currentcolor only.** Icons inherit the parent's color so they tint cream on ink, brass on the CTA, sage on agent bubbles.
-4. **Lucide as the substitute set.** The codebase does **not** ship its own icon font or SVG sprite, so this system uses [Lucide](https://lucide.dev) at the CDN as the closest aesthetic match (thin, geometric, monoline). **Flagged substitution — see Caveats.**
 5. **No emoji. No Unicode dingbat icons** in the chrome. The em dash and middle dot are fine in prose; ✅ ✨ 🔥 are not on brand and will never be.
 6. **The brand mark** is wordmark only — _Lavish Editor_ set in Geist Sans 750 with `.02em` tracking. There is no symbol. (`assets/lavish-wordmark.svg`.)
-
-To use Lucide via CDN:
-
-```html
-<script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
-<i data-lucide="square-pen"></i>
-<script>
-  lucide.createIcons();
-</script>
-```
 
 If you reach for an icon and can't justify it in one sentence, delete it.
 
 ---
-
-## Caveats (please read)
-
-1. **Font substitution.** The repo uses system fonts (`ui-sans-serif`, `ui-monospace`). For the brand surface I've upgraded to **Geist Sans** + **Geist Mono** (both Google Fonts) and added **EB Garamond** as the literary serif. These are aesthetic _additions_ — if you prefer to stay system-only, swap the `--font-sans` and `--font-mono` variables in `colors_and_type.css` and remove the `@import`. If you have licensed faces you'd rather use (e.g. _Söhne_, _GT America_, _Berkeley Mono_), drop them into `fonts/` and update the same variables.
-2. **No icon font in the repo.** I'm substituting **Lucide** (CDN). If you want a different set (Phosphor, Heroicons, Tabler), say the word.
-3. **No Figma / no slides.** I built only what the codebase justifies. Hand me a Figma URL or a deck and I'll add `slides/` and a marketing kit.
-4. **The product surface I've recreated is the Editor chrome.** The CLI is intentionally not "designed" — it's TOON output and tables — so it lives only in `README.md`, not in `ui_kits/`.
-
-**Your turn:** open the Design System tab to flip through every card, then open `ui_kits/editor/index.html` to play with the clickable chrome. **Tell me what feels off.** Specifically: the gold, the serif/sans pairing, the chat-bubble palette, and whether the agent-as-sage / user-as-amber metaphor lands. Those four decisions cascade into everything else.

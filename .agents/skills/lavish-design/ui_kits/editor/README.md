@@ -38,3 +38,5 @@ This is a **kit**, not a build of the product. Skipped:
 - File-path identity, session store, long-polling.
 
 Read `src/server.js`, `src/chrome-client.js`, `src/chrome.css`, and `src/artifact-sdk.js` in the lavish-axi repo for the canonical behaviour.
+
+Build the optional preview scripts from the checkout root with `pnpm run build:previews`. Then open `index.html`. These samples use the locally installed React packages.

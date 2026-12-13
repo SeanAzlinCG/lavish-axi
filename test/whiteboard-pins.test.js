@@ -6,7 +6,7 @@ import test from "node:test";
 // diagram.db internals, and versions past 11.13.0 silently degrade class/ER/
 // state diagrams and subgraph flowcharts to non-editable image fallbacks
 // (mermaid-to-excalidraw#108). The whiteboard bundle therefore pins mermaid
-// EXACTLY - independent of the newer Mermaid CDN version artifacts use for
+// EXACTLY for both conversion and artifact
 // rendering. If a bump is attempted, this test forces a deliberate re-probe of
 // native conversion before it lands.
 

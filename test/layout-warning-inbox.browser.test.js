@@ -50,8 +50,6 @@ test(
       LAVISH_AXI_PORT: String(port),
       LAVISH_AXI_STATE_DIR: path.join(temp, "state"),
       LAVISH_AXI_NO_OPEN: "1",
-      LAVISH_AXI_TELEMETRY: "0",
-      LAVISH_AXI_HOST: "127.0.0.1",
       LAVISH_AXI_LINK_HOST: "127.0.0.1",
     };
     const chromeEnv = {
@@ -427,8 +425,6 @@ test("a live reload preserves the review context Lavish owns", { skip: !runBrows
     LAVISH_AXI_PORT: String(port),
     LAVISH_AXI_STATE_DIR: path.join(temp, "state"),
     LAVISH_AXI_NO_OPEN: "1",
-    LAVISH_AXI_TELEMETRY: "0",
-    LAVISH_AXI_HOST: "127.0.0.1",
     LAVISH_AXI_LINK_HOST: "127.0.0.1",
   };
   const chromeEnv = {

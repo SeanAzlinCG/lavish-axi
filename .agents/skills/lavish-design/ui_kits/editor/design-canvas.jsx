@@ -566,7 +566,12 @@ function DCArtboard() { return null; }
 // minimal standalone document. Both are independent of viewport zoom.
 async function dcExport(node, w, h, name, kind) {
   try { await document.fonts.ready; } catch {}
-  const toDataURL = (url) => fetch(url).then((r) => r.blob()).then((b) => new Promise((res) => {
+  const fetchLocalAsset = (ref) => {
+    const asset = new URL(ref, location.href);
+    if (asset.origin !== location.origin) return Promise.reject(new Error("External asset"));
+    return fetch(asset, { redirect: "error" });
+  };
+  const toDataURL = (url) => fetchLocalAsset(url).then((r) => r.blob()).then((b) => new Promise((res) => {
     const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = () => res(url); fr.readAsDataURL(b);
   })).catch(() => url);
 
@@ -578,7 +583,7 @@ async function dcExport(node, w, h, name, kind) {
   const fontRules = [], pending = [], seen = new Set();
   const scrapeCss = (href) => {
     if (seen.has(href)) return; seen.add(href);
-    pending.push(fetch(href).then((r) => r.text()).then((css) => {
+    pending.push(fetchLocalAsset(href).then((r) => r.text()).then((css) => {
       for (const m of css.match(/@font-face\s*{[^}]*}/g) || []) fontRules.push({ css: m, base: href });
       for (const m of css.matchAll(/@import\s+(?:url\()?['"]?([^'")\s;]+)/g))
         scrapeCss(new URL(m[1], href).href);

@@ -7,10 +7,7 @@ import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { AxiError } from "axi-sdk-js";
-
-process.env.LAVISH_AXI_HOST = "127.0.0.1";
-process.env.LAVISH_AXI_LINK_HOST = "127.0.0.1";
+import { AxiError } from "../vendor/axi-sdk-js/index.js";
 
 import { createOpenOutput, createPollOutput, getCommandHelp, resolveAgentReply, VERSION } from "../src/cli.js";
 import { serve } from "../src/server.js";
@@ -219,7 +216,6 @@ test("poll rejects over-limit agent reply files and stdin with an actionable err
   const env = {
     ...process.env,
     LAVISH_AXI_STATE_DIR: path.join(dir, "state"),
-    LAVISH_AXI_TELEMETRY: "0",
   };
   try {
     for (const result of [
@@ -250,7 +246,6 @@ test("poll --agent-reply-file and stdin land multiline Markdown in the transcrip
   await writeFile(replyFile, STRUCTURED_REPLY, "utf8");
   const server = await serve({
     port: 0,
-    host: "127.0.0.1",
     stateFile: path.join(stateDir, "state.json"),
     version: VERSION,
   });
@@ -258,9 +253,6 @@ test("poll --agent-reply-file and stdin land multiline Markdown in the transcrip
     ...process.env,
     LAVISH_AXI_STATE_DIR: stateDir,
     LAVISH_AXI_PORT: String(server.port),
-    LAVISH_AXI_HOST: "127.0.0.1",
-    LAVISH_AXI_LINK_HOST: "127.0.0.1",
-    LAVISH_AXI_TELEMETRY: "0",
     LAVISH_AXI_NO_OPEN: "1",
   };
   try {

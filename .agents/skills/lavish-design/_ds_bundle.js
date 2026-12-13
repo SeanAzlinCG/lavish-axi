@@ -2084,7 +2084,12 @@ async function dcExport(node, w, h, name, kind) {
   try {
     await document.fonts.ready;
   } catch {}
-  const toDataURL = url => fetch(url).then(r => r.blob()).then(b => new Promise(res => {
+  const fetchLocalAsset = (ref) => {
+    const asset = new URL(ref, location.href);
+    if (asset.origin !== location.origin) return Promise.reject(new Error("External asset"));
+    return fetch(asset, { redirect: "error" });
+  };
+  const toDataURL = url => fetchLocalAsset(url).then(r => r.blob()).then(b => new Promise(res => {
     const fr = new FileReader();
     fr.onload = () => res(fr.result);
     fr.onerror = () => res(url);
@@ -2102,7 +2107,7 @@ async function dcExport(node, w, h, name, kind) {
   const scrapeCss = href => {
     if (seen.has(href)) return;
     seen.add(href);
-    pending.push(fetch(href).then(r => r.text()).then(css => {
+    pending.push(fetchLocalAsset(href).then(r => r.text()).then(css => {
       for (const m of css.match(/@font-face\s*{[^}]*}/g) || []) fontRules.push({
         css: m,
         base: href

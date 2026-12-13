@@ -2,22 +2,24 @@ import { listPlaybooks, PLAYBOOK_ROUTER_INSTRUCTION } from "./playbooks.js";
 
 export const TAILWIND_BROWSER_VERSION = "4.2.4";
 export const DAISYUI_VERSION = "5.5.19";
-export const MERMAID_VERSION = "11.15.0";
+export const MERMAID_VERSION = "11.12.1";
 
-export const DESIGN_CDN_URLS = {
-  tailwind: `https://cdn.jsdelivr.net/npm/@tailwindcss/browser@${TAILWIND_BROWSER_VERSION}/dist/index.global.js`,
-  daisyui: `https://cdn.jsdelivr.net/npm/daisyui@${DAISYUI_VERSION}/daisyui.css`,
-  daisyuiThemes: `https://cdn.jsdelivr.net/npm/daisyui@${DAISYUI_VERSION}/themes.css`,
+const DESIGN_LOCAL_URLS = {
+  tailwind: "/design/tailwindcss-browser.js",
+  daisyui: "/design/daisyui.css",
+  daisyuiThemes: "/design/daisyui-themes.css",
 };
 
-export const MERMAID_CDN_URL = `https://cdn.jsdelivr.net/npm/mermaid@${MERMAID_VERSION}/dist/mermaid.esm.min.mjs`;
+const MERMAID_URL = "/design/mermaid.js";
 
-export const DESIGN_CDN_SNIPPET = `<link rel="stylesheet" href="${DESIGN_CDN_URLS.daisyui}">
-<link rel="stylesheet" href="${DESIGN_CDN_URLS.daisyuiThemes}">
-<script src="${DESIGN_CDN_URLS.tailwind}"></script>`;
+const DESIGN_LOCAL_SNIPPET = `<link rel="stylesheet" href="${DESIGN_LOCAL_URLS.daisyui}">
+<link rel="stylesheet" href="${DESIGN_LOCAL_URLS.daisyuiThemes}">
+<script src="${DESIGN_LOCAL_URLS.tailwind}"></script>`;
 
-export const MERMAID_CDN_SNIPPET = `<script type="module">
-  import mermaid from "${MERMAID_CDN_URL}";
+// Export inlines classic scripts. The inline module runs after the diagram markup is parsed.
+const MERMAID_SNIPPET = `<script src="${MERMAID_URL}"></script>
+<script type="module">
+  mermaid.startOnLoad = false;
 
   // Render Mermaid in a theme that matches the artifact page, and re-render when
   // the viewer flips the page theme - Mermaid never restyles an already-rendered
@@ -151,12 +153,12 @@ export const REVISION_REGISTRY_SNIPPET = `<script type="application/json" data-l
 // summary, and the design command help. The installable skill does not embed this rule;
 // it points at `lavish-axi design`. Edit the rule here only.
 export const DESIGN_PRIORITY_RULE =
-  "Decide the design direction in this strict priority order, and only move to the next step when the current one truly yields nothing: (1) if the user asked for a specific look or named design system, use that; (2) otherwise you must first inspect the project the artifact is about - the subject or product whose content or UI it represents, which may differ from your current working directory - and match that project's design system: Tailwind or theme config, shared CSS variables or design tokens, component library, brand assets, or existing styled pages. If the artifact previews, proposes, or mocks a specific app's UI, render it in that app's own design system so it faithfully shows the product, even when you are running in a different repo; (3) only when both steps come up empty, use the Lavish-recommended Tailwind CSS browser runtime v4 + DaisyUI v5, available via CDN, and prefer that CDN snippet over hand-writing styles unless explicitly instructed otherwise by the user.";
+  "Decide the design direction in this strict priority order, and only move to the next step when the current one truly yields nothing: (1) if the user asked for a specific look or named design system, use that; (2) otherwise you must first inspect the project the artifact is about - the subject or product whose content or UI it represents, which may differ from your current working directory - and match that project's design system: Tailwind or theme config, shared CSS variables or design tokens, component library, brand assets, or existing styled pages. If the artifact previews, proposes, or mocks a specific app's UI, render it in that app's own design system so it faithfully shows the product, even when you are running in a different repo; (3) only when both steps come up empty, use the bundled Tailwind CSS browser runtime v4 + DaisyUI v5 and prefer the local snippet over hand-writing styles unless explicitly instructed otherwise by the user.";
 
 export const DESIGN_SYSTEM_HINT =
-  "Lavish does not auto-inject any design system - artifacts stay portable so they render identically when opened directly without lavish-axi running. Before writing any HTML: " +
+  "Lavish does not auto-inject any design system. Use local assets only. For a portable file, run `lavish-axi export <html-file>` to inline the bundled `/design/` assets. Before writing any HTML: " +
   DESIGN_PRIORITY_RULE +
-  " Run `lavish-axi design` for a content-to-playbook router, a copy-pasteable CDN snippet, the whiteboard (Mermaid) opt-in snippet, and the DaisyUI component reference. When you deliver the artifact, state which of the three design sources you used and why.";
+  " Run `lavish-axi design` for a content-to-playbook router, a copy-pasteable local snippet, the whiteboard (Mermaid) opt-in snippet, and the DaisyUI component reference. When you deliver the artifact, state which of the three design sources you used and why.";
 
 export const DAISYUI_THEMES = [
   "light",
@@ -204,26 +206,23 @@ export function createDesignOutput() {
     },
     design: {
       summary:
-        "Use this Lavish CDN fallback only if (1) the user gave no design direction and (2) you already inspected the project the artifact is about and found no design system or style conventions to match. If you have not checked the subject project yet, check first. Lavish does not auto-inject any design system; artifacts stay portable HTML. Paint an explicit page background and readable text. " +
+        "Use this local fallback only if (1) the user gave no design direction and (2) you already inspected the project the artifact is about and found no design system or style conventions to match. If you have not checked the subject project yet, check first. Lavish does not auto-inject any design system. Paint an explicit page background and readable text. " +
         DESIGN_PRIORITY_RULE +
-        " Lavish adds only its SDK script to your file and never wraps a fragment, so start it with `<!doctype html>`: without one the page renders in quirks mode, where `<table>` text stops inheriting the color a wrapper theme sets. Paste the CDN snippet below into your `<head>`.",
-      cdn_snippet: DESIGN_CDN_SNIPPET,
-      cdn_urls: DESIGN_CDN_URLS,
+        " Lavish never wraps a fragment, so start it with `<!doctype html>`: without one the page renders in quirks mode, where `<table>` text stops inheriting the color a wrapper theme sets. Paste the local snippet below into your `<head>`. Use only local assets. Lavish serves `/design/` during review. Run `lavish-axi export <html-file>` to inline those files before opening the HTML outside Lavish.",
+      local_snippet: DESIGN_LOCAL_SNIPPET,
+      local_urls: DESIGN_LOCAL_URLS,
       versions: { tailwind: TAILWIND_BROWSER_VERSION, daisyui: DAISYUI_VERSION },
-      latest_docs: "https://daisyui.com/components/",
-      docs_note:
-        "Use this command for common syntax. Read the latest DaisyUI docs for full details when using advanced or unfamiliar components.",
       layout_safety_snippet: LAYOUT_SAFETY_CSS_SNIPPET,
       layout_safety_note:
-        "Optional copy-paste CSS for artifacts with dense nested grid/flex layouts, badges, wide monospace or pixel fonts, or local media. Paste it into the artifact yourself when useful. Lavish never auto-injects it, so direct-open portability stays intact.",
+        "Optional copy-paste CSS for artifacts with dense nested grid/flex layouts, badges, wide monospace or pixel fonts, or local media. Paste it into the artifact yourself when useful. Lavish never auto-injects it.",
       other_design_systems:
         "If the user asks for a different design system (Bootstrap, custom CSS, plain HTML, etc.), use that instead - Lavish does not require DaisyUI.",
     },
     whiteboard_tooling: {
       use_when:
         "Opt-in only: author a diagram as Mermaid in a `.mermaid` container solely when the user asks for an editable whiteboard - Lavish turns it into an Excalidraw whiteboard whose edits come back as feedback. Every other figure is hand-authored inline SVG per the diagram playbook.",
-      mermaid_cdn_snippet: MERMAID_CDN_SNIPPET,
-      cdn_urls: { mermaid: MERMAID_CDN_URL },
+      mermaid_snippet: MERMAID_SNIPPET,
+      local_urls: { mermaid: MERMAID_URL },
       versions: { mermaid: MERMAID_VERSION },
       library_icons: {
         use_when:
@@ -232,14 +231,14 @@ export function createDesignOutput() {
         example:
           "flowchart LR\n  %% lavish-icon api aws-architecture-icons/AWS Lambda\n  user([Customer]) --> api[Orders API]",
         notes:
-          "One comment line per icon node, in flowcharts only. Keep the node's label naming the component: the icon sits above it. Mermaid ignores `%%` lines, so exported, shared, and directly opened copies show the plain node, and so does the whiteboard when the library or item is missing. A library item the reviewer drops on the whiteboard arrives in the edit summary as `Added library item <ref>`; add it to the Mermaid source as a node with its own `%% lavish-icon` line.",
+          "One comment line per icon node, in flowcharts only. Keep the node's label naming the component: the icon sits above it. Mermaid ignores `%%` lines, so exported copies show the plain node, and so does the whiteboard when the library or item is missing. A library item the reviewer drops on the whiteboard arrives in the edit summary as `Added library item <ref>`; add it to the Mermaid source as a node with its own `%% lavish-icon` line.",
       },
     },
     revision_marking: {
       use_when:
         "Opt-in only: on a regeneration that answers the reviewer's feedback, declare what you changed so the browser can show a Revisions legend. Skip it on a first draft, and skip it when you rewrote the whole artifact - a legend that marks everything says nothing.",
       registry_snippet: REVISION_REGISTRY_SNIPPET,
-      how: 'Append one entry per round to the `data-lavish-revisions` JSON (oldest first, stable `id`s), and put `data-lavish-revision="<id>"` on each block you actually edited or added. Lavish reads them and never restyles the page, so the saved file looks the same opened directly.',
+      how: 'Append one entry per round to the `data-lavish-revisions` JSON (oldest first, stable `id`s), and put `data-lavish-revision="<id>"` on each block you actually edited or added. Lavish reads them without restyling the page.',
     },
     tab_meta:
       "Opt-in: a long-lived artifact can show live state on the background browser tab with `window.lavish?.setDocumentMeta?.({ title, icon })`; see the README.",

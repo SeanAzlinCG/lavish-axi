@@ -26,7 +26,7 @@ If the user invokes this skill without any other guidance, ask them what they wa
 4. **The element annotation outline = the focus outline:** 2px brass, 2px offset. Text range annotations use a translucent brass highlight instead; both mean "attention is here."
 5. **Shadows only on floating surfaces** (tooltip, annotation card). Never on buttons or in-panel cards.
 6. **Sage = agent. Amber = user. Rust = danger.** Don't mix.
-7. **Words first, icons second.** When you must reach for an icon, use Lucide (stroke, 1.5, currentColor).
+7. **Words first, icons second.** Use local inline SVG for icons.
 
 ## To produce a new HTML artifact
 

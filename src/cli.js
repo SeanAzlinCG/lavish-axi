@@ -10,13 +10,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { access, readFile, writeFile } from "node:fs/promises";
-import { get as httpGet } from "node:http";
-import { isIP } from "node:net";
+import { request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { text as readText } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 
-import { AxiError, installSessionStartHooks, RESERVED_COMMANDS, runAxiCli } from "axi-sdk-js";
+import { AxiError, installSessionStartHooks, runAxiCli } from "../vendor/axi-sdk-js/index.js";
 
 import { createDesignOutput, DESIGN_PRIORITY_RULE, DESIGN_SYSTEM_HINT } from "./design-reference.js";
 import {
@@ -25,29 +25,7 @@ import {
   exportWarningSummaries,
   splitExportWarnings,
 } from "./export-bundle.js";
-import {
-  createUnpublishedPageHtml,
-  hostRejectedShareWrite,
-  normalizeSiteId,
-  publishedDespiteError,
-  publishToHtmlApp,
-  updateHtmlApp,
-} from "./html-app.js";
-import { discoveryHosts, localInterfaceAddresses } from "./local-address.js";
-import {
-  clientHost,
-  defaultPort,
-  ensureStateDir,
-  hostForUrl,
-  isWildcardHost,
-  LOOPBACK_HOST,
-  publicOrigin,
-  resolveConcreteListenHosts,
-  serverLogFile,
-  stateDir,
-  stateFile,
-  stateId,
-} from "./paths.js";
+import { defaultPort, ensureStateDir, LOOPBACK_HOST, serverLogFile, stateDir, stateFile, stateId } from "./paths.js";
 import {
   computeVsCodePluginLocationsUpdate,
   linkCursorLocalPlugin,
@@ -63,28 +41,8 @@ import { analyzeSelfPaint, SELF_PAINT_WARNING } from "./self-paint.js";
 import { resolveDesignAssetPath, serve } from "./server.js";
 import { isHtmlPath } from "./artifact-path.js";
 import { canonicalFile, sessionKey, SessionStore } from "./session-store.js";
-import { generateSharePassword } from "./share-password.js";
-import { initDefaultTelemetry } from "./telemetry.js";
 import { excalidrawLibrariesDir, loadExcalidrawLibraries } from "./whiteboard-library-store.js";
 
-const SHARE_VALUE_FLAGS = ["--password", "--token", "--site", "--update-key"];
-const COMMANDS = new Set([
-  "open",
-  "poll",
-  "reply",
-  "end",
-  "stop",
-  "server",
-  "playbook",
-  "design",
-  "setup",
-  "export",
-  "share",
-  "libraries",
-]);
-// SDK-reserved built-ins (e.g. `update`) must reach runAxiCli untouched; otherwise
-// the bare-arg normalization below would rewrite them into the hidden `open` command.
-const RESERVED = new Set(RESERVED_COMMANDS);
 const DESCRIPTION =
   "Lavish Editor helps agents turn rich HTML artifacts into collaborative human review surfaces. Whenever you are about to give user a complex response that will be easier to understand via a rich / interactive page, consider using Lavish Editor. " +
   "First generate an interactive HTML artifact according to user request, then run `lavish-axi <html-file>` so the user can visually review it, annotate elements or selected text, queue prompts, and send feedback back through `lavish-axi poll`.";
@@ -189,9 +147,6 @@ export function isVersionOnlyArgv(argv) {
 }
 
 export async function run(argv) {
-  // `--version` sits on the agent-startup hot path (harnesses probe every tool's version
-  // at session start), so it must never pay for state-dir creation or the telemetry
-  // request drain in the `finally` below - that drain alone costs up to a full second.
   if (isVersionOnlyArgv(argv)) {
     process.stdout.write(`${VERSION}\n`);
     return;
@@ -200,50 +155,33 @@ export async function run(argv) {
   const normalizedArgv = normalizeArgv(argv);
   const agent = detectInvokingAgent(process.env);
   const isTopLevelHelp = argv.length === 1 && argv[0] === "--help";
-  const command = telemetryCommandName(argv);
-  const telemetry = initDefaultTelemetry({
-    app: "lavish-axi",
+  await runAxiCli({
+    description: DESCRIPTION,
     version: VERSION,
-    platform: process.platform,
-    arch: process.arch,
+    argv: isTopLevelHelp ? [] : normalizedArgv,
+    topLevelHelp: createTopLevelHelp({ agent }),
+    home: async () =>
+      createHomeOutput({
+        bin: process.argv[1] || "lavish-axi",
+        sessions: isTopLevelHelp ? [] : await visibleSessions(),
+        includeSessions: !isTopLevelHelp,
+        agent,
+      }),
+    commands: {
+      open: openCommand,
+      poll: pollCommand,
+      reply: replyCommand,
+      end: endCommand,
+      stop: stopCommand,
+      playbook: playbookCommand,
+      design: designCommand,
+      setup: setupCommand,
+      server: serverCommand,
+      export: exportCommand,
+      libraries: librariesCommand,
+    },
+    getCommandHelp: (command) => getCommandHelp(command, { agent }),
   });
-  telemetry.pageview(`/${command}`, { command });
-  try {
-    await runAxiCli({
-      description: DESCRIPTION,
-      version: VERSION,
-      argv: isTopLevelHelp ? [] : normalizedArgv,
-      topLevelHelp: createTopLevelHelp({ agent }),
-      home: async () =>
-        createHomeOutput({
-          bin: process.argv[1] || "lavish-axi",
-          sessions: isTopLevelHelp ? [] : await visibleSessions(),
-          includeSessions: !isTopLevelHelp,
-          agent,
-        }),
-      commands: {
-        open: openCommand,
-        poll: pollCommand,
-        reply: replyCommand,
-        end: endCommand,
-        stop: stopCommand,
-        playbook: playbookCommand,
-        design: designCommand,
-        setup: setupCommand,
-        server: serverCommand,
-        export: exportCommand,
-        share: shareCommand,
-        libraries: librariesCommand,
-      },
-      getCommandHelp: (command) => getCommandHelp(command, { agent }),
-    });
-    telemetry.track("command", { command, status: "success" });
-  } catch (error) {
-    telemetry.track("command", { command, status: "error" });
-    throw error;
-  } finally {
-    await telemetry.close(1_000);
-  }
 }
 
 export function collapseHomeDirectory(file, home) {
@@ -260,19 +198,8 @@ export function collapseHomeDirectory(file, home) {
 }
 
 export function normalizeArgv(argv) {
-  const first = argv[0];
-  if (!first || COMMANDS.has(first) || RESERVED.has(first)) {
-    return argv;
-  }
-  if (first.startsWith("-")) {
-    return argv.some((arg) => isHtmlPath(arg)) ? ["open", ...argv] : argv;
-  }
-  return ["open", ...argv];
-}
-
-export function telemetryCommandName(argv) {
-  const normalized = normalizeArgv(argv);
-  return normalized[0] && !normalized[0].startsWith("-") ? normalized[0] : "home";
+  const file = firstPositionalArg(argv);
+  return isHtmlPath(file) ? ["open", ...argv] : argv;
 }
 
 export function createHomeOutput({ bin, sessions, includeSessions = true, agent = "generic" }) {
@@ -306,9 +233,7 @@ export function createHomeOutput({ bin, sessions, includeSessions = true, agent 
       'Run `lavish-axi reply <html-file> --agent-reply "<message>"` to show a concise reply and exit once Lavish Editor accepts it, when you are handing a result back and are not about to long-poll. The board stops showing Working only after this command exits 0. Use `lavish-axi poll <html-file> --agent-reply "<message>"` when that reply should be followed by another wait for feedback. A longer reply uses `--agent-reply-file <path>` (`-` reads stdin) on either command. Run `lavish-axi reply --help` for the receipt contract',
       'Mermaid is the whiteboard opt-in, not the diagram default: only when the user asks for an editable whiteboard, author that diagram as Mermaid in a `.mermaid` container. Rendered Mermaid diagrams there become embedded, editable Excalidraw whiteboards in the browser (click a diagram to unlock editing; a Fullscreen action opens it over the whole viewport) - flowchart, sequence, class, ER, and state diagrams convert to editable shapes; other types embed as an image to draw on. Scenes autosave locally; an unmodified autosave silently re-converts when a reload changes the Mermaid source. If the reviewer edited the scene, they choose to re-convert and discard saved edits or keep editing the saved scene. Standalone and exported copies still render plain Mermaid. Queue feedback adds a prompt to the Conversation panel; when the user sends it, poll returns a tag "whiteboard" prompt carrying a bounded edit summary plus local scenePath (.excalidraw JSON) and previewPath (PNG) files - read the summary first, open the files only when needed, then apply the edits by updating the Mermaid source in the artifact (never try to write the scene back)',
       "Run `lavish-axi end <html-file>` to end a session as the agent - ending it this way still allows a plain reopen later. When the user ends it from the browser instead, a later `lavish-axi <html-file>` refuses to reopen it without `--reopen`",
-      "Run `lavish-axi export <html-file> [--out <path>]` to write a portable copy of the artifact - one HTML file with its LOCAL assets inlined - so it opens with no Lavish server and no sibling files. Remote CDN/font references are left as links, so it needs network to render those. Users can also export from the browser chrome's overflow menu",
-      "Run `lavish-axi share <html-file> [--private | --password <pw>]` to publish the artifact on ht-ml.app (https://ht-ml.app), a third-party hosting service not part of Lavish, and get back a visitable URL. Shares are PUBLIC by default, so anyone with the link can open them. Pass --private to publish a PRIVATE page behind a password Lavish generates and returns - hand the user that password with the URL and say it is a shared secret anyone they give it to can use; --password <pw> uses one you were already given instead. Local assets are inlined; remote refs load over the network. It also returns a secret update_key that can republish or lock the same URL later - run `lavish-axi share --help` before using it. Users can also publish from the browser chrome's overflow menu",
-      "A request under a hostname Lavish does not answer to (a reverse-proxy name, a LAN IP) gets 403 `forbidden host`. Set `LAVISH_AXI_ALLOWED_HOSTS` in the environment that starts the server, running `lavish-axi stop` first if one is already up. See README's Allowed hosts section for the rules",
+      "Run `lavish-axi export <html-file> [--out <path>]` to write one HTML file with local assets inlined. Review blocks remote resources. Export preserves remote references without fetching them, so opening the standalone file can contact those sites. You can also export from the browser's overflow menu",
       "Run `lavish-axi stop` to shut down the background server (it also self-stops when idle or after the last session ends with nothing connected)",
       `Run \`lavish-axi playbook <playbook_id>\` for focused artifact guidance. ${PLAYBOOK_ROUTER_HELP}`,
       DESIGN_SYSTEM_HINT,
@@ -336,27 +261,14 @@ export function createPlaybookOutput(args) {
   return { playbook };
 }
 
-export function createOpenOutput({
-  file,
-  url,
-  status,
-  agent = "generic",
-  selfPaintWarning = undefined,
-  networkWarning = undefined,
-}) {
+export function createOpenOutput({ file, url, status, agent = "generic", selfPaintWarning = undefined }) {
   const selfPaintPrefix = selfPaintWarning
     ? `First fix the unpainted page surface flagged in self_paint_warning and save - Lavish live-reloads the artifact automatically, so you do not need to re-run \`lavish-axi ${file}\`. `
     : "";
-  // A failed bind is invisible to the person holding a review link at that address - the page
-  // simply does not load - so the agent is told to pass it on rather than leave it in a field.
-  const networkPrefix = networkWarning
-    ? "Lavish could not serve every address it was asked to (see network_warning): when you next message the user, tell them, because review links at that address will not load until it clears. "
-    : "";
   return {
     session: { file, url, status },
-    ...(networkWarning ? { network_warning: networkWarning } : {}),
     ...(selfPaintWarning ? { self_paint_warning: selfPaintWarning } : {}),
-    next_step: `${networkPrefix}${selfPaintPrefix}Do not respond to the user just yet. Now you must run \`lavish-axi poll ${file}\`. This command long-polls until the user sends feedback, ends the session, or leaves every review window disconnected past the reconnect grace period, and it stays silent the whole time - that is normal, never kill it. Layout issues the browser detects do not return this poll; they wait in the user's Layout issues inbox until the user queues them, then arrive as an ordinary tag "layout-warnings" prompt. Do not pass --timeout-ms during normal agent use. ${pollExecutionGuidance({ agent })} After applying feedback, run \`lavish-axi poll ${file} --agent-reply "<message for the user>"\` without --timeout-ms to show a concise response in Lavish Editor and keep waiting for more feedback. If instead you are handing back a result without starting another long-poll, run \`lavish-axi reply ${file} --agent-reply "<message for the user>"\` to get an acceptance receipt. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_NEXT_POINTER} If the user ends the session, stop polling and do not reopen it by re-running \`lavish-axi ${file}\` unless the user asks for further review or something genuinely important needs their visual attention - deliver routine updates directly in this conversation instead. When reopening is warranted, run \`lavish-axi ${file} --reopen\`.`,
+    next_step: `${selfPaintPrefix}Do not respond to the user just yet. Now you must run \`lavish-axi poll ${file}\`. This command long-polls until the user sends feedback, ends the session, or leaves every review window disconnected past the reconnect grace period, and it stays silent the whole time - that is normal, never kill it. Layout issues the browser detects do not return this poll; they wait in the user's Layout issues inbox until the user queues them, then arrive as an ordinary tag "layout-warnings" prompt. Do not pass --timeout-ms during normal agent use. ${pollExecutionGuidance({ agent })} After applying feedback, run \`lavish-axi poll ${file} --agent-reply "<message for the user>"\` without --timeout-ms to show a concise response in Lavish Editor and keep waiting for more feedback. If instead you are handing back a result without starting another long-poll, run \`lavish-axi reply ${file} --agent-reply "<message for the user>"\` to get an acceptance receipt. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_NEXT_POINTER} If the user ends the session, stop polling and do not reopen it by re-running \`lavish-axi ${file}\` unless the user asks for further review or something genuinely important needs their visual attention - deliver routine updates directly in this conversation instead. When reopening is warranted, run \`lavish-axi ${file} --reopen\`.`,
   };
 }
 
@@ -364,10 +276,9 @@ export function createOpenOutput({
 // browser. Reviving it silently would reopen a browser window the human deliberately closed, so
 // this refuses and requires the explicit --reopen opt-in instead of erroring - the session
 // staying closed is the correct, idempotent outcome unless the agent has a real reason to reopen.
-export function createUserEndedOpenOutput({ file, url, networkWarning = undefined }) {
+export function createUserEndedOpenOutput({ file, url }) {
   return {
     session: { file, url, status: "user-ended" },
-    ...(networkWarning ? { network_warning: networkWarning } : {}),
     next_step: `The user explicitly ended this Lavish Editor session from the browser, so \`lavish-axi ${file}\` did not reopen it. Do not reopen unless the user asks for further review or something genuinely important needs their visual attention - deliver routine updates directly in this conversation instead. When reopening is warranted, run \`lavish-axi ${file} --reopen\`.`,
   };
 }
@@ -382,33 +293,30 @@ async function openCommand(args) {
   const selfPaintWarning = await selfPaintWarningForFile(absolute);
   const noGate = args.includes("--no-gate");
   const reopen = args.includes("--reopen");
+  const key = sessionKey(absolute);
   const baseUrl = await ensureServer({
     forceRestart: shouldForceRestartForLocalBuild(process.argv[1] || ""),
-    reloadKey: sessionKey(absolute),
+    reloadKey: key,
   });
   const response = await postJson(`${baseUrl}/api/sessions`, { file: absolute, noGate, reopen });
-  if (response.status === "user-ended") {
-    return createUserEndedOpenOutput({
-      file: absolute,
-      url: response.url,
-      networkWarning: response.network_warning,
-    });
-  }
+  // Never give the OS a URL supplied by another process, even a loopback listener.
+  const sessionUrl = `${baseUrl}/session/${key}`;
+  if (response.status === "user-ended") return createUserEndedOpenOutput({ file: absolute, url: sessionUrl });
+  const url = noGate ? `${sessionUrl}?no-gate=1` : sessionUrl;
   if (shouldOpenBrowser(args, process.env)) {
     try {
       const open = (await import("open")).default;
-      await open(response.url);
+      await open(url);
     } catch {
       response.status = "ready";
     }
   }
   return createOpenOutput({
     file: absolute,
-    url: response.url,
+    url,
     status: response.status || "opened",
     agent: detectInvokingAgent(process.env),
     selfPaintWarning,
-    networkWarning: response.network_warning,
   });
 }
 
@@ -487,7 +395,7 @@ async function pollCommand(args) {
       // can leave the first claim alive and make the retry reject itself as LISTENER_ACTIVE.
       retries: 0,
       onResponse: (pollResponse) => {
-        if (pollResponse.headers.get(POLL_STATE_HEADER) === "listening") notifyHerdrPollReady();
+        if (pollResponse.headers[POLL_STATE_HEADER] === "listening") notifyHerdrPollReady();
       },
     });
     if (response.code === "LISTENER_REPLACED") {
@@ -695,10 +603,7 @@ async function endCommand(args) {
   return { session: { file: absolute, status: response.status || "ended" } };
 }
 
-// Produce a portable copy of an artifact: one HTML file with its LOCAL assets (relative-path
-// stylesheets, scripts, images, fonts) inlined as data URIs. Remote CDN/font references are left
-// as-is for the browser to load, so the export needs network to render those. Lavish makes no
-// outbound requests - export is a pure local file transform, server-independent.
+// Export reads only local assets. The standalone file retains the author's remote references.
 async function exportCommand(args) {
   const file = firstPositionalArg(args, ["--out"]);
   if (!file) {
@@ -739,13 +644,12 @@ export function createExportOutput({ source, output, html, warnings, selfPaintWa
   if (allWarnings.length) result.warnings = exportWarningSummaries(allWarnings);
   if (unresolved.length) result.unresolved_local_assets = exportWarningSummaries(unresolved);
   if (notices.length) result.notices = exportWarningSummaries(notices);
+  const remoteNotice = "Opening the export outside Lavish can contact remote sites referenced by the artifact.";
   if (unresolved.length) {
-    result.next_step =
-      "Some LOCAL assets could not be inlined and were left as references (see unresolved_local_assets); they will break once the file is moved. Remote CDN/font references are intentionally left as links and render where there is network access.";
-  } else if (notices.length) {
-    result.next_step = `Wrote ${output} with export notices (see notices). Open it directly or host it anywhere - it needs no Lavish server. Local assets are inlined; remote CDN/font references are left as links, so it needs network to render those.`;
+    result.next_step = `Some LOCAL assets could not be inlined (see unresolved_local_assets). They may break if you move the file. ${remoteNotice}`;
   } else {
-    result.next_step = `Wrote ${output}. Open it directly or host it anywhere - it needs no Lavish server. Local assets are inlined; remote CDN/font references are left as links, so it needs network to render those.`;
+    const notice = notices.length ? " with export notices (see notices)" : "";
+    result.next_step = `Wrote ${output}${notice}. Open it directly. It needs no Lavish server. ${remoteNotice}`;
   }
   if (selfPaintWarning) {
     result.self_paint_warning = selfPaintWarning;
@@ -754,551 +658,58 @@ export function createExportOutput({ source, output, html, warnings, selfPaintWa
   return result;
 }
 
-function assetWarningSummaries(warnings) {
-  return exportWarningSummaries(warnings);
-}
-
-// Publish, republish, or unpublish a page on third-party ht-ml.app; `resolveShareRequest` owns
-// which of the three the arguments describe. Creating POSTs the local-inlined HTML - built the same
-// way as `export`, remote refs left as links - to `/v1/sites`, needs no account or API key, and
-// returns the share URL plus the secret update_key. Republishing and unpublishing instead PUT to
-// `/v1/sites/{site_id}` authorized by that update_key and mint no new one; unpublish reads no file
-// at all and sends a placeholder page. Server-independent.
-export async function shareCommand(args) {
-  const request = resolveShareRequest(args);
-  if (request.mode === "unpublish") {
-    const site = await unpublishShareSite(request);
-    return createShareUnpublishOutput({ site, siteId: request.siteId });
-  }
-
-  await assertHtmlFile(request.file);
-  const absolute = await canonicalFile(request.file);
-  const root = path.dirname(absolute);
-  const source = await readFile(absolute, "utf8");
-  const { html, warnings } = await buildSelfContainedHtml(source, {
-    baseDir: root,
-    confineDir: root,
-    resolveAbsolute: resolveDesignAssetPath,
-  });
-  const selfPaintWarning = analyzeSelfPaint(source).painted ? undefined : SELF_PAINT_WARNING;
-
-  if (request.mode === "update") {
-    const site = await updateShareSite(request, html);
-    return createShareUpdateOutput({
-      source: absolute,
-      site,
-      warnings,
-      password: request.generatedPassword ? request.password : undefined,
-      passwordProtected: Boolean(request.password),
-      selfPaintWarning,
-    });
-  }
-
-  const site = await createShareSite(request, html);
-  return createShareOutput({
-    source: absolute,
-    site,
-    warnings,
-    passwordProtected: Boolean(request.password),
-    password: request.generatedPassword ? request.password : undefined,
-    selfPaintWarning,
-  });
-}
-
-// Every surface that tells the user how to republish prints this one command, because a hint the
-// CLI itself rejects is worse than no hint: `--site`/`--update-key` alone parse to a usage error,
-// and the HTML file positional is what makes the shape a command that runs.
-//
-// A suggested command may never carry a password PLACEHOLDER. Every other placeholder here fails
-// loudly when an agent substitutes the real values and leaves one literal - `<html-file>` is not a
-// file, `<key>` earns a 401 - but any non-empty string is a valid password, so a literal `<pw>`
-// would be accepted and would rotate a live page to a secret nobody was told, with no way to clear
-// it afterwards. `--private` is safe to name because it takes no value and Lavish reports what it
-// minted; an explicit password is described in words instead.
-function republishCommand(siteId, { privatePage = false } = {}) {
-  return `lavish-axi share <html-file> --site ${siteId} --update-key <key>${privatePage ? " --private" : ""}`;
-}
-
-function republishPrivateCommand(siteId) {
-  return republishCommand(siteId, { privatePage: true });
-}
-
-function unpublishCommand(siteId) {
-  return `lavish-axi share --unpublish --site ${siteId} --update-key <key>`;
-}
-
-// A 200 the host answered with an unreadable body is not an unknown outcome - the page landed - and
-// hedging it away discards the strongest honest report available. Whatever fields did arrive are
-// handed over, because a url with no update_key names a live page whose write credential is gone.
-function incompletePublishError(request, message, received) {
-  const url = String(received.url || "").trim();
-  const updateKey = String(received.updateKey || "").trim();
-  const siteId = String(received.siteId || "").trim();
-  const visibility = request.password
-    ? `behind the password this run sent`
-    : `PUBLICLY, readable by anyone who has the link`;
-  const suggestions = [
-    `ht-ml.app accepted this publish - the page IS live, hosted ${visibility} - but its response was malformed, so Lavish could not read the whole result back. Do not report this as a failed publish.`,
-    url
-      ? `Its address is ${url} - give the user that URL.`
-      : `The response carried no url, so Lavish cannot name the page's address.`,
-  ];
-  if (updateKey) {
-    suggestions.push(
-      `Its update_key is ${updateKey}${siteId ? ` and its site_id is ${siteId}` : ""} - keep it, because ht-ml.app issues one only once and it is the only credential for changing or unpublishing the page.`,
-    );
-  } else {
-    suggestions.push(
-      `No update_key reached Lavish, and ht-ml.app issues one only once and has no delete endpoint, so this page can never be republished or unpublished. There is no recovery for it.`,
-    );
-  }
-  suggestions.push(`Re-running this command publishes a SECOND page at a new URL; it does not replace the first.`);
-  if (request.generatedPassword && request.password) {
-    suggestions.push(`That page requires the password Lavish generated for it: ${request.password}`);
-  }
-  return new AxiError(message, "UNKNOWN", suggestions);
-}
-
-// Creating is the highest-consequence instance of the same split, because it is the one write with
-// no way back. A 4xx means nothing was published. Anything else can follow a POST the origin
-// already committed, and the response that was lost is the ONLY copy of the update_key - issued
-// once, and the sole credential for a host with no delete endpoint - so a page that landed this way
-// can never be republished or unpublished by anyone. Nothing here may suggest a recovery, because
-// there is none: re-running mints a second page rather than replacing the first.
-async function createShareSite(request, html) {
-  try {
-    return await publishToHtmlApp(html, { password: request.password, token: request.token });
-  } catch (error) {
-    if (hostRejectedShareWrite(error)) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    const landed = publishedDespiteError(error);
-    if (landed) throw incompletePublishError(request, message, landed);
-    const hosting = request.password
-      ? `the artifact is now hosted on ht-ml.app behind the password this run sent`
-      : `the artifact is now hosted PUBLICLY on ht-ml.app, readable by anyone who has the link`;
-    const suggestions = [
-      `ht-ml.app may or may not have published this page, so treat the outcome as unknown.`,
-      `If it landed, ${hosting}, and the response carrying its url, site_id, and update_key was lost.`,
-      `An update_key is issued once and ht-ml.app has no delete endpoint, so such a page can never be republished or unpublished - there is no recovery for it. Tell the user rather than implying the publish simply failed.`,
-      `Re-running this command publishes a SECOND page at a new URL; it does not replace or reclaim the first.`,
-    ];
-    if (request.generatedPassword && request.password) {
-      suggestions.push(`If it landed, that page requires the password Lavish generated for it: ${request.password}`);
-    }
-    throw new AxiError(message, "UNKNOWN", suggestions);
-  }
-}
-
-// Whether the outcome is unknown is a property of the FAILURE, not of what the request carried: a
-// 4xx the host answered means it wrote nothing, while a 5xx or no answer at all can follow a PUT
-// the origin already committed, leaving the hosted page showing content Lavish reported as never
-// sent. So every indeterminate republish reports that and names a re-run that converges.
-// A generated password is an ADDITIONAL layer on that report, not its trigger: it only ever reaches
-// the user through the success output, so an indeterminate failure could otherwise leave the page
-// rotated to a secret nobody holds. A rejection must never carry it, because it gates nothing.
-async function updateShareSite(request, html) {
-  try {
-    return await updateHtmlApp(request.siteId, html, {
-      updateKey: request.updateKey,
-      password: request.password,
-    });
-  } catch (error) {
-    if (hostRejectedShareWrite(error)) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    const generated = Boolean(request.generatedPassword && request.password);
-    const retry = generated ? republishPrivateCommand(request.siteId) : republishCommand(request.siteId);
-    const samePassword = !generated && request.password ? `, passing the same --password value you supplied` : "";
-    const suggestions = [
-      `ht-ml.app may or may not have applied this republish, so treat the outcome as unknown: the hosted page may already show the new content.`,
-      `Re-running \`${retry}\`${samePassword} is safe and converges on the same result either way.`,
-    ];
-    if (generated) {
-      suggestions.push(
-        `If it landed, the page now requires the password Lavish generated for it: ${request.password} - the re-run above rotates it to a fresh one Lavish reports on success.`,
-      );
-    }
-    throw new AxiError(message, "UNKNOWN", suggestions);
-  }
-}
-
-// ht-ml.app has no delete endpoint, so the closest honest thing is a republish: replace the content
-// and lock the URL behind a password nobody is given. The update_key is the way back. The same
-// indeterminate-outcome rule as a republish applies - a 5xx or a timeout can follow a PUT the
-// origin already committed - so reporting a flat failure would tell the user the page is still
-// readable when it may already be the locked placeholder. No password is offered here: the lock
-// password is discarded by design, so there is nothing recoverable to hand back.
-async function unpublishShareSite(request) {
-  try {
-    return await updateHtmlApp(request.siteId, createUnpublishedPageHtml(), {
-      updateKey: request.updateKey,
-      password: generateSharePassword(),
-    });
-  } catch (error) {
-    if (hostRejectedShareWrite(error)) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    throw new AxiError(message, "UNKNOWN", [
-      `ht-ml.app may or may not have applied this unpublish, so treat the outcome as unknown: the page may already be the locked placeholder.`,
-      `Re-running \`${unpublishCommand(request.siteId)}\` is safe and converges on the same result either way.`,
-      `The update_key still works, so \`${republishPrivateCommand(request.siteId)}\` brings the page back behind a password you can see.`,
-    ]);
-  }
-}
-
-// Resolve which of `share`'s three shapes the arguments describe - publish, republish, or
-// unpublish - and which password the host should be sent. Pure, so the conflict rules are
-// testable without a network call or a file on disk. A password is never accepted from the artifact
-// or the browser; this is the only place one is generated for a request, the sole exception being
-// `--unpublish`, which mints its own directly because that value is discarded rather than reported.
-export function resolveShareRequest(args) {
-  const unpublish = args.includes("--unpublish");
-  const generate = args.includes("--private");
-  const explicitPassword = shareFlagValue(args, "--password");
-  const siteId = shareFlagValue(args, "--site");
-  const updateKey = shareFlagValue(args, "--update-key");
-  const token = shareFlagValue(args, "--token");
-  const file = firstPositionalArg(args, SHARE_VALUE_FLAGS);
-
-  if (generate && explicitPassword) {
-    throw new AxiError("--private generates a password, so it cannot be combined with --password", "VALIDATION_ERROR", [
-      "Pass --private to have Lavish mint one, or --password <pw> to choose it yourself",
-    ]);
-  }
-  // A republish authenticates as the page itself: the Authorization header carries the update_key,
-  // so there is no room for a bearer token and silently accepting one would look like it applied.
-  if (token && (unpublish || siteId || updateKey)) {
-    throw new AxiError(
-      "--token only applies when creating a page: a republish authenticates with the update_key, which is what the Authorization header carries",
-      "VALIDATION_ERROR",
-      ["Drop --token and keep --site <site_id> --update-key <key>"],
-    );
-  }
-
-  if (unpublish) {
-    if (file) {
-      throw new AxiError("--unpublish replaces a published page and takes no HTML file", "VALIDATION_ERROR", [
-        "Run `lavish-axi share --unpublish --site <site_id> --update-key <key>`",
-      ]);
-    }
-    if (generate || explicitPassword) {
-      throw new AxiError(
-        "--unpublish locks the page with its own password and takes no password flag",
-        "VALIDATION_ERROR",
-        ["Run `lavish-axi share --unpublish --site <site_id> --update-key <key>`"],
-      );
-    }
-    assertSiteCredential(siteId, updateKey);
-    return {
-      mode: "unpublish",
-      file: null,
-      siteId: assertShareSiteId(siteId),
-      updateKey,
-      password: undefined,
-      generatedPassword: false,
-      token,
-    };
-  }
-
-  if (siteId || updateKey) {
-    assertSiteCredential(siteId, updateKey);
-    assertShareFile(file);
-    return {
-      mode: "update",
-      file,
-      siteId: assertShareSiteId(siteId),
-      updateKey,
-      ...resolveSharePassword({ generate, explicitPassword }),
-      token,
-    };
-  }
-
-  assertShareFile(file);
-  return {
-    mode: "create",
-    file,
-    siteId: null,
-    updateKey: null,
-    ...resolveSharePassword({ generate, explicitPassword }),
-    token,
-  };
-}
-
-// An absent password preserves whatever the page already has. There is no "clear" value: the host
-// accepts an empty password and ignores it, so offering one would report a page as public while it
-// is still gated.
-function resolveSharePassword({ generate, explicitPassword }) {
-  if (generate) return { password: generateSharePassword(), generatedPassword: true };
-  if (explicitPassword) return { password: explicitPassword, generatedPassword: false };
-  return { password: undefined, generatedPassword: false };
-}
-
-function assertSiteCredential(siteId, updateKey) {
-  if (!siteId) {
-    throw new AxiError("--site <site_id> is required to change a published page", "VALIDATION_ERROR", [
-      "The site_id is in the share output from when the page was published",
-    ]);
-  }
-  if (!updateKey) {
-    throw new AxiError("--update-key <key> is required to change a published page", "VALIDATION_ERROR", [
-      "The update_key was returned once when the page was published; there is no way to recover it",
-    ]);
-  }
-}
-
-// Read one of share's value-taking flags. `flagValue` takes the next token unconditionally, which
-// every other command tolerates because its blast radius is a bad argument; here an empty unquoted
-// shell variable makes `--password $PW --site abc` read "--site" as the password and ROTATE a live
-// page to a literal nobody knows, and the host cannot clear a password afterwards. So share refuses
-// the shapes that would be guesses rather than values. The `--password=<pw>` form stays permissive
-// past the leading `--` because nothing can be swallowed there.
-function shareFlagValue(args, flag) {
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === "--") break;
-    if (arg === flag) return checkedShareFlagValue(flag, args[i + 1], { swallows: true });
-    if (arg.startsWith(`${flag}=`)) return checkedShareFlagValue(flag, arg.slice(flag.length + 1), {});
-  }
-  return undefined;
-}
-
-function checkedShareFlagValue(flag, value, { swallows = false }) {
-  const hint =
-    flag === "--password"
-      ? `Quote the value as ${flag} "<pw>" - an unquoted shell variable that is unset expands to nothing - or pass --private to have Lavish generate one`
-      : `Quote the value as ${flag} "<value>"`;
-  if (swallows && typeof value === "string" && value.startsWith("--")) {
-    throw new AxiError(
-      `${flag} was given no value: the next argument ${value} is another flag, so it would have been used as the value`,
-      "VALIDATION_ERROR",
-      [hint, `Use ${flag}=<value> if the value itself starts with --`],
-    );
-  }
-  const trimmed = String(value ?? "").trim();
-  if (!trimmed) {
-    const consequence =
-      flag === "--password"
-        ? ", and publishing a PUBLIC page while you believed it was gated is the worse failure"
-        : "";
-    throw new AxiError(`${flag} was given an empty value${consequence}`, "VALIDATION_ERROR", [hint]);
-  }
-  return trimmed;
-}
-
-// normalizeSiteId is the library-level guard and throws a plain Error for direct callers. At the
-// CLI boundary a bad --site is a usage mistake like any other, and pasting the share URL is the
-// likeliest one, so it gets the same VALIDATION_ERROR shape and a hint about where the id comes
-// from - raised here rather than inside updateHtmlApp, which only runs after the whole artifact
-// has been read and bundled.
-function assertShareSiteId(siteId) {
-  try {
-    return normalizeSiteId(siteId);
-  } catch (error) {
-    throw new AxiError(error instanceof Error ? error.message : String(error), "VALIDATION_ERROR", [
-      "The site_id is in the share output from when the page was published, and in the browser publish dialog's Site ID row",
-    ]);
-  }
-}
-
-function assertShareFile(file) {
-  if (!file) {
-    throw new AxiError("HTML file path is required", "VALIDATION_ERROR", ["Run `lavish-axi share <html-file>`"]);
-  }
-}
-
-export function createShareOutput({
-  source,
-  site,
-  warnings,
-  passwordProtected = false,
-  password = undefined,
-  selfPaintWarning = undefined,
-}) {
-  const allWarnings = Array.isArray(warnings) ? warnings : [];
-  const { unresolved, notices } = splitExportWarnings(allWarnings);
-  const isPasswordProtected = Boolean(passwordProtected);
-  // The host either returned no site_id or returned one `normalizeSiteId` refuses, which is the
-  // same thing for the user: `--site` is half the republish credential, so without a usable one
-  // the page can never be changed again even though its update_key is in hand. Emitting an empty
-  // string beside guidance that says to keep it would hide that until `--site` rejected it.
-  const republishableSiteId = String(site.site_id ?? "").trim();
-  const result = {
-    share: {
-      source,
-      url: site.url,
-      ...(republishableSiteId ? { site_id: republishableSiteId } : {}),
-      update_key: site.update_key,
-      status: site.status || "active",
-      public: !isPasswordProtected,
-      visibility: isPasswordProtected ? "private" : "public",
-      password_protected: isPasswordProtected,
-      ...(password ? { password } : {}),
-      unresolved_local_assets: unresolved.length,
-      notices: notices.length,
-    },
-  };
-  const passwordNote = isPasswordProtected ? " This page is PASSWORD-PROTECTED; viewers also need the password." : "";
-  if (allWarnings.length) result.warnings = exportWarningSummaries(allWarnings);
-  if (unresolved.length) result.unresolved_local_assets = assetWarningSummaries(unresolved);
-  if (notices.length) result.notices = assetWarningSummaries(notices);
-  const noticeNote = notices.length ? " Export notices are available in notices." : "";
-  const hostNote =
-    "ht-ml.app (https://ht-ml.app), a third-party host not part of Lavish, hosts the page, so it needs no Lavish server.";
-  const updateKeyNote = republishableSiteId
-    ? "The update_key is a secret shown only once; keep it to republish the page later with --site and --update-key (there is no recovery, and ht-ml.app has no delete). "
-    : "The host did not return a site_id Lavish can use, and --site is half the republish credential, so this page can NEVER be republished or unpublished even though its update_key is in hand. Tell the user that now rather than letting them discover it later. ";
-  if (unresolved.length) {
-    result.next_step =
-      `Published ${isPasswordProtected ? "a PASSWORD-PROTECTED page at " : ""}${site.url}, but some LOCAL assets could not be inlined and were left as references (see unresolved_local_assets); inspect the hosted page and fix missing local assets before sharing it.${passwordNote}${noticeNote} ` +
-      `Remote CDN/font references are intentionally left as links and render where there is network access. ` +
-      updateKeyNote +
-      hostNote;
-  } else if (isPasswordProtected) {
-    result.next_step =
-      `Published a PASSWORD-PROTECTED page: ${site.url} - share this URL with the user and provide the password separately; viewers also need the password. ` +
-      `${noticeNote ? `${noticeNote} ` : ""}` +
-      updateKeyNote +
-      hostNote;
-  } else {
-    result.next_step =
-      `Published a PUBLIC page that anyone with the link can view: ${site.url} - share this URL with the user. ` +
-      `${noticeNote ? `${noticeNote} ` : ""}` +
-      updateKeyNote +
-      hostNote;
-  }
-  if (password) result.next_step = `${generatedPasswordNote(password)} ${result.next_step}`;
-  if (selfPaintWarning) {
-    result.self_paint_warning = selfPaintWarning;
-    result.next_step = `Fix the unpainted page surface flagged in self_paint_warning, then re-run the share command and share only its replacement URL - the hosted page renders over ht-ml.app's own surface. ${result.next_step}`;
-  }
-  return result;
-}
-
-// Republish output. Visibility is "unchanged" unless this call set a password, because Lavish
-// persists nothing about a published page and the host never reports its current password. So a
-// plain republish reports what Lavish DID, never what the page IS: it cannot know whether the page
-// is gated, and an authoritative guess either way is one the user would act on.
-export function createShareUpdateOutput({
-  source,
-  site,
-  warnings,
-  password = undefined,
-  passwordProtected = false,
-  selfPaintWarning = undefined,
-}) {
-  const allWarnings = Array.isArray(warnings) ? warnings : [];
-  const { unresolved, notices } = splitExportWarnings(allWarnings);
-  const visibility = passwordProtected ? "private" : "unchanged";
-  const url = String(site.url ?? "").trim();
-  const result = {
-    share: {
-      source,
-      url,
-      site_id: site.site_id,
-      status: site.status || "active",
-      updated: true,
-      visibility,
-      ...(password ? { password } : {}),
-      unresolved_local_assets: unresolved.length,
-      notices: notices.length,
-    },
-  };
-  if (allWarnings.length) result.warnings = exportWarningSummaries(allWarnings);
-  if (unresolved.length) result.unresolved_local_assets = assetWarningSummaries(unresolved);
-  if (notices.length) result.notices = assetWarningSummaries(notices);
-  const noticeNote = notices.length ? " Export notices are available in notices." : "";
-  const unresolvedNote = unresolved.length
-    ? " Some LOCAL assets could not be inlined and were left as references (see unresolved_local_assets); inspect the hosted page."
-    : "";
-  const visibilityNote =
-    visibility === "private"
-      ? " It is PASSWORD-PROTECTED; viewers also need the password. That gate is NOT instant: if the page had been public, it was observed still answering uncredentialed requests from ht-ml.app's CDN cache for minutes afterwards, so do not tell the user it is gated right away; a page that was already private has no such cached copy and leaks nothing."
-      : " This republish did not touch the page's password, so whatever it had when it was last published still applies. Lavish stores nothing about a published page, so this output cannot tell you whether that is a password or none - and a page published without one stays readable by anyone who has the link.";
-  result.next_step = url
-    ? `Republished ${source} to the same URL: ${url} - viewers see the new version immediately and no new link is needed.${visibilityNote}${unresolvedNote}${noticeNote} ` +
-      `Keep the same update_key; it is still the only credential for this page.`
-    : `Republished ${source} in place as site_id ${site.site_id} - viewers see the new version immediately and no new link is needed, but the host did not report a URL for the page, so use the one from when it was published rather than guessing.${visibilityNote}${unresolvedNote}${noticeNote} ` +
-      `Keep the same update_key; it is still the only credential for this page.`;
-  if (password) result.next_step = `${generatedPasswordNote(password)} ${result.next_step}`;
-  if (selfPaintWarning) {
-    result.self_paint_warning = selfPaintWarning;
-    result.next_step = `Fix the unpainted page surface flagged in self_paint_warning, then republish - the hosted page renders over ht-ml.app's own surface. ${result.next_step}`;
-  }
-  return result;
-}
-
-// Unpublish output. The page is replaced and locked, never removed, and saying otherwise would
-// leave the user believing content is gone from a URL that still resolves.
-// `siteId` is the locally validated id the request was addressed to, and it - never the host's
-// echo - is what the suggested republish command interpolates: that string is text an agent may
-// run, so a host answering with `abc123 --password evil` must not be able to append flags to it.
-export function createShareUnpublishOutput({ site, siteId = undefined }) {
-  const url = String(site.url ?? "").trim();
-  const commandSiteId = siteId || site.site_id;
-  const target = url
-    ? `Replaced the page at ${url} with an "unpublished" placeholder`
-    : `Replaced the page published as site_id ${site.site_id} with an "unpublished" placeholder (the host did not report a URL for it, so use the one from when it was published rather than guessing)`;
-  return {
-    share: {
-      url,
-      site_id: site.site_id,
-      status: site.status || "active",
-      unpublished: true,
-      visibility: "private",
-    },
-    next_step:
-      `${target} and locked it behind a fresh random password that was discarded. The replacement itself is immediate: the previous content is gone from that URL, not merely hidden. ` +
-      `The LOCK is what is not instant for a page that was public - its CDN copy was observed serving the new placeholder to uncredentialed requests for minutes afterwards - so the placeholder may be readable without the password until the edge cache turns over. Do not tell the user the URL is unreachable right away. ` +
-      `ht-ml.app has NO delete endpoint: the page is not deleted, the URL still resolves, and the host still holds whatever was published. Tell the user that rather than saying it was deleted. ` +
-      `The update_key is still the only credential for this page - republish with \`${republishPrivateCommand(commandSiteId)}\` to bring it back, then give the user the new password it returns. ` +
-      `ht-ml.app cannot remove a page's password once it has one, so a republished page stays private.`,
-  };
-}
-
-function generatedPasswordNote(password) {
-  return (
-    `The password is ${password} - Lavish generated it and does not store it anywhere. ` +
-    `Give it to the user with the URL and tell them it is a SHARED SECRET: anyone they pass it to can read the page.`
-  );
-}
-
 // Explicitly shut down the running Lavish Editor server. Unlike `end` (which closes a single
 // session), this stops the background process so it stops dangling between sessions.
 export async function stopCommand(args) {
   const port = Number(flagValue(args, "--port") || defaultPort());
-  // A server that fell back to loopback answers there rather than at the requested bind host, and
-  // a `stop` that only dials the requested host reports "not-running" while leaving it running.
-  // A same-port duplicate at another address is this installation's server too, so it stops as well.
-  const { baseUrl, duplicates, foreign } = await findRunningServer(port);
-  if (foreign) throw otherInstallationError(port, foreign);
-  await stopDuplicateServers(duplicates, { reason: "stop" });
-  return shutdownServerOnPort(port, { baseUrl, currentVersion: VERSION });
+  return shutdownServerOnPort(port);
 }
 
 export async function shutdownServerOnPort(
   port,
   {
-    baseUrl = `http://${hostForUrl(clientHost())}:${port}`,
     currentVersion = VERSION,
     fetchHealth: healthFetcher = fetchHealth,
     requestShutdown: shutdownRequester = requestShutdown,
     waitForPortFree: portFreeWaiter = waitForPortFree,
     killServerProcess = killLavishListener,
-    processMatchesLavish = listenerMatchesLavish,
   } = {},
 ) {
+  const baseUrl = serverBaseUrl(port);
   const health = await healthFetcher(baseUrl);
-  if (!health) {
-    return { server: { status: "not-running", port } };
-  }
-  if (!(await canControlServerOnPort(baseUrl, health, processMatchesLavish))) {
-    return { server: { status: "not-lavish", port } };
-  }
-  await shutdownRequester(baseUrl, { reason: "stop" });
-  let freed = await portFreeWaiter(baseUrl, 3000);
-  if (!freed && shouldKillProcessOnPort(currentVersion, health)) {
-    if (!killServerProcess(baseUrl)) throw unidentifiedListenerError(baseUrl);
-    freed = await portFreeWaiter(baseUrl, 3000);
-  }
+  if (!health) return { server: { status: "not-running", port } };
+  if (health.app !== "lavish-axi") return { server: { status: "not-lavish", port } };
+  assertOwnedServer(port, health);
+  const freed = await stopOwnedServer(
+    baseUrl,
+    health,
+    { reason: "stop" },
+    {
+      currentVersion,
+      shutdownRequester,
+      portFreeWaiter,
+      killServerProcess,
+    },
+  );
   return { server: { status: freed ? "stopped" : "stopping", port } };
+}
+
+async function stopOwnedServer(
+  baseUrl,
+  health,
+  request,
+  {
+    currentVersion = VERSION,
+    shutdownRequester = requestShutdown,
+    portFreeWaiter = waitForPortFree,
+    killServerProcess = killLavishListener,
+  } = {},
+) {
+  await shutdownRequester(baseUrl, request);
+  if (await portFreeWaiter(baseUrl, 3000, health)) return true;
+  if (!shouldKillProcessOnPort(currentVersion, health)) return false;
+  if (!killServerProcess(baseUrl)) throw unidentifiedListenerError(baseUrl);
+  return portFreeWaiter(baseUrl, 3000, health);
 }
 
 const LIBRARY_ITEM_LIST_LIMIT = 50;
@@ -1329,7 +740,7 @@ export function createLibrariesOutput({ dir, libraries, skipped, search = "", li
   }
   if (libraries.length === 0) {
     output.help = [
-      `Copy Excalidraw library files (.excalidrawlib, for example from https://libraries.excalidraw.com) into ${dir}; every whiteboard's library panel then lists their items`,
+      `Copy Excalidraw library files (.excalidrawlib) into ${dir}; every whiteboard's library panel then lists their items`,
     ];
     return output;
   }
@@ -1390,6 +801,7 @@ async function setupCommand(args) {
     hooks: { status: "installed", integrations: "Claude Code, Codex, OpenCode, GitHub Copilot CLI" },
     help: [
       "Restart your agent session to receive lavish-axi ambient context",
+      "Setup leaves Codex settings unchanged. If hooks are disabled, enable them in Codex yourself to receive context.",
       "Run `lavish-axi setup plugin` to also register the Agent Plugin in VS Code, Cursor, and GitHub Copilot CLI",
     ],
   };
@@ -1398,7 +810,7 @@ async function setupCommand(args) {
 /**
  * Register this installed package as an Agent Plugin in every supported client that is
  * present. The package directory itself is the plugin root, so nothing is downloaded and
- * no marketplace is involved - clients read the same files `npm install` already wrote.
+ * no marketplace is involved - clients read the local checkout.
  *
  * Like `setup hooks`, this only ever runs from an explicit user invocation.
  *
@@ -1728,7 +1140,6 @@ async function serverCommand(args) {
     stateFile: stateFile(),
     version: VERSION,
     debug,
-    extraListenHosts: flagValues(args, "--also-listen"),
   });
   await server.done;
   return "";
@@ -1737,15 +1148,21 @@ async function serverCommand(args) {
 async function visibleSessions() {
   const store = new SessionStore(stateFile());
   const sessions = (await store.listSessions()).filter((session) => session.status !== "ended");
-  const { health } = await findRunningServer(defaultPort());
+  if (sessions.length === 0) return [];
+  const baseUrl = serverBaseUrl(defaultPort());
+  const health = await fetchHealth(baseUrl, HEALTH_PROBE_TIMEOUT_MS);
   const listeners = new Map(
-    Array.isArray(health?.listeners)
+    isOwnedServer(health) && Array.isArray(health.listeners)
       ? health.listeners
           .filter((listener) => listener && typeof listener.key === "string")
           .map((listener) => [listener.key, listener.label || "agent-listener"])
       : [],
   );
-  return sessions.map((session) => ({ ...session, listener: listeners.get(session.key) || "none" }));
+  return sessions.map((session) => ({
+    ...session,
+    url: `${baseUrl}/session/${session.key}`,
+    listener: listeners.get(session.key) || "none",
+  }));
 }
 
 async function assertHtmlFile(file) {
@@ -1764,297 +1181,64 @@ async function assertHtmlFile(file) {
 const HEALTH_PROBE_TIMEOUT_MS = 500;
 const DEFAULT_HEALTH_TIMEOUT_MS = 2000;
 const MAX_HEALTH_BODY_BYTES = 256 * 1024;
-// A reconcile asks the server to re-detect Tailscale and retry any unbound address before
-// answering, which can take longer than a plain health read.
-const HEALTH_RECONCILE_TIMEOUT_MS = 3000;
 
-// The addresses a Lavish server on this port could be answering at: the host this CLI is
-// configured for and loopback. Agents on one machine do not share LAVISH_AXI_HOST, so loopback is
-// the meeting point - every server binds it first as the port lock. See `discoveryHosts` for the
-// opt-in sweep that also finds a pre-0.1.78 server pinned to another address alone.
-function serverCandidateHosts() {
-  return discoveryHosts([clientHost(), LOOPBACK_HOST]);
+function serverBaseUrl(port) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new AxiError("Expected a port between 1 and 65535", "VALIDATION_ERROR");
+  }
+  return `http://${LOOPBACK_HOST}:${port}`;
 }
 
-function serverBaseUrl(host, port) {
-  return `http://${hostForUrl(host)}:${port}`;
-}
-
-// A server is this installation's when it reports our state file. One from before `state_id`
-// existed (0.1.77 and older) cannot say, so it counts as ours only at an address this CLI controls -
-// its configured host or loopback - where replacing it is the upgrade path; anywhere else it may
-// belong to another installation and is never adopted or stopped.
-function isOwnedServer(entry, controlHosts) {
-  if (entry.health.app !== "lavish-axi") return false;
-  if (typeof entry.health.state_id === "string") return entry.health.state_id === stateId();
-  return controlHosts.has(entry.host);
-}
-
-// Another installation's Lavish server at an address this CLI controls is never used, replaced, or
-// stopped: its sessions and state file are not ours.
-function otherInstallationError(port, foreign) {
-  const dir = typeof foreign.health.state_dir === "string" ? foreign.health.state_dir : "an unknown state directory";
-  return new AxiError(
-    `Port ${port} is served by another Lavish installation at ${foreign.host} (state directory ${dir})`,
-    "SERVER_ERROR",
-    [`Set LAVISH_AXI_PORT to another port, or set LAVISH_AXI_STATE_DIR to ${dir} to use that installation`],
+function isOwnedServer(health) {
+  return (
+    health?.app === "lavish-axi" &&
+    health.ok === true &&
+    health.state_id === stateId() &&
+    Array.isArray(health.hosts) &&
+    health.hosts.length === 1 &&
+    health.hosts[0] === LOOPBACK_HOST
   );
 }
 
-// Returns where a Lavish server actually answered, plus any OTHER Lavish daemon of this
-// installation found on the same port at an address the chosen one does not serve. Every candidate
-// is probed in parallel and each probe is bounded, so a hanging or foreign address cannot mask
-// loopback, and a response whose app is lavish-axi wins over a foreign /health. When nothing
-// answers, the primary URL is still returned so callers have something to spawn against and report.
-async function findRunningServer(port, { reconcileNetwork = false } = {}) {
-  const controlHosts = new Set([clientHost(), LOOPBACK_HOST]);
-  const probed = await Promise.all(
-    serverCandidateHosts().map(async (host) => {
-      const baseUrl = serverBaseUrl(host, port);
-      const health = await probeHealth(baseUrl, { reconcileNetwork: false, timeoutMs: HEALTH_PROBE_TIMEOUT_MS });
-      return health ? { host, baseUrl, health } : null;
-    }),
-  );
-  const found = probed.filter((entry) => entry !== null);
-  const owned = found.filter((entry) => isOwnedServer(entry, controlHosts));
-  const foreign =
-    found.find(
-      (entry) =>
-        controlHosts.has(entry.host) && entry.health.app === "lavish-axi" && !isOwnedServer(entry, controlHosts),
-    ) ?? null;
-  const chosen = owned[0];
-  if (!chosen) {
-    const other = found.find((entry) => controlHosts.has(entry.host));
-    return other
-      ? { baseUrl: other.baseUrl, health: other.health, duplicates: [], foreign }
-      : { baseUrl: serverBaseUrl(clientHost(), port), health: null, duplicates: [], foreign };
-  }
-  let health = chosen.health;
-  if (reconcileNetwork) {
-    health =
-      (await probeHealth(chosen.baseUrl, { reconcileNetwork: true, timeoutMs: HEALTH_RECONCILE_TIMEOUT_MS })) ?? health;
-  }
-  return { baseUrl: chosen.baseUrl, health, duplicates: ownedDuplicates(owned, chosen), foreign };
+function assertOwnedServer(port, health) {
+  if (isOwnedServer(health)) return;
+  const message =
+    health?.app === "lavish-axi"
+      ? `Port ${port} is served by another Lavish installation or a server that is not local-only`
+      : `Port ${port} is occupied by a non-Lavish server`;
+  throw new AxiError(message, "SERVER_ERROR", [`Set LAVISH_AXI_PORT to another port`]);
 }
 
-// Other Lavish daemons of this installation on the same port. An address the chosen server itself
-// reports as bound, or a matching process identity through a proxy, is not a duplicate. A server
-// too old to report its addresses is about to be replaced by version, so every other address is
-// retired with it: an old daemon left holding loopback would otherwise make the upgraded server
-// refuse to start.
-function ownedDuplicates(owned, chosen) {
-  const covered = new Set([chosen.host, ...(Array.isArray(chosen.health.hosts) ? chosen.health.hosts : [])]);
-  const chosenId = chosen.health.process_id;
-  const duplicates = [];
-  for (const entry of owned) {
-    const processId = entry.health.process_id;
-    if (
-      entry === chosen ||
-      covered.has(entry.host) ||
-      (typeof processId === "string" && processId !== "" && processId === chosenId)
-    )
-      continue;
-    duplicates.push(entry);
-    for (const host of Array.isArray(entry.health.hosts) ? entry.health.hosts : [entry.host]) covered.add(host);
-  }
-  return duplicates;
-}
-
-// Duplicates are retired over their own /shutdown, never by process name or port-wide signal, so
-// nothing but an identified Lavish server of this installation is ever stopped.
-async function stopDuplicateServers(duplicates, { reloadKey = "", reason = "" } = {}) {
-  for (const duplicate of duplicates) {
-    await requestShutdown(duplicate.baseUrl, {
-      reloadKey,
-      reason: reason || serverReplacementReason(VERSION, duplicate.health),
-    });
-    await waitForPortFree(duplicate.baseUrl, 3000);
-  }
-}
-
-// Keep the running server, retiring any same-port duplicate first. Only duplicates whose addresses
-// the kept server already requests reach here (`hostsToServe`), and the reconcile afterwards makes
-// it bind an address the duplicate was holding right away, instead of on its next background retry.
-async function adoptServer(baseUrl, duplicates, reloadKey) {
-  if (duplicates.length === 0) return baseUrl;
-  await stopDuplicateServers(duplicates, { reloadKey });
-  await probeHealth(baseUrl, { reconcileNetwork: true, timeoutMs: HEALTH_RECONCILE_TIMEOUT_MS });
-  return baseUrl;
-}
-
-// The concrete addresses this CLI's own LAVISH_AXI_HOST needs a server to serve. Without an explicit
-// host any running server will do: loopback is always served, and Tailscale is the server's to
-// detect. A name that does not resolve right now is still required as the name, so the server is
-// asked to serve it, retries it, and reports it as network_warning instead of it being dropped.
-async function requiredServerHosts(env = process.env) {
-  const envHost = env.LAVISH_AXI_HOST?.trim();
-  if (!envHost || isWildcardHost(envHost)) return [];
-  return resolveConcreteListenHosts([clientHost(env)], { keepUnresolved: true });
-}
-
-// Which required addresses a running server was never asked to serve. An address it was asked for
-// but has not bound yet is NOT missing: that server is already retrying it, and a replacement could
-// not bind it either. A server too old to report its requested addresses is judged by version.
-export function missingServerHosts(healthBody, requiredHosts) {
-  if (!healthBody || !Array.isArray(healthBody.requested_hosts)) return [];
-  return requiredHosts.filter((host) => !healthBody.requested_hosts.includes(host));
-}
-
-// Every address the replaced servers were asked to serve, so a replacement - for an upgrade, a
-// changed network, or a missing host - never drops another agent's address and its review links.
-// This CLI's own hosts come from its environment. An address that is no longer on this machine (a
-// Tailscale IP from a network that went away) is left out, so the replacement does not retry it
-// forever; one still on a local interface is kept even when the network around it changed.
-export function inheritedListenHosts(
-  healthBodies,
-  requiredHosts,
-  inherited = [],
-  localAddresses = localInterfaceAddresses(),
-) {
-  const hosts = [...inherited];
-  for (const health of healthBodies) {
-    if (!health || !Array.isArray(health.requested_hosts)) continue;
-    for (const host of health.requested_hosts) {
-      if (host === LOOPBACK_HOST || requiredHosts.includes(host)) continue;
-      if (isIP(host) && !localAddresses.includes(host)) continue;
-      if (!hosts.includes(host)) hosts.push(host);
-    }
-  }
-  return hosts;
-}
-
-// Every address a kept server has to be asked to serve: this CLI's own, and every address a
-// same-port duplicate serves, so retiring that duplicate never takes its review links with it.
-function hostsToServe(requiredHosts, duplicates) {
-  return inheritedListenHosts(
-    duplicates.map((duplicate) => duplicate.health),
-    [],
-    requiredHosts,
-  );
-}
-
-async function probeHealth(baseUrl, { reconcileNetwork, timeoutMs }) {
-  const health = await fetchHealth(baseUrl, { reconcileNetwork, timeoutMs });
-  return health && typeof health === "object" ? health : null;
-}
-
-// `reloadKey` names the session this invocation is about to open. A version-driven replacement
-// reloads that chrome only; every other open review page is told it is outdated and left alone.
+// A replacement reloads only the session this invocation is about to open.
 async function ensureServer({ forceRestart = false, reloadKey = "" } = {}) {
-  publicOrigin(process.env);
   const port = defaultPort();
-  const requiredHosts = await requiredServerHosts();
-  const { baseUrl, health: existing, duplicates, foreign } = await findRunningServer(port, { reconcileNetwork: true });
-  if (foreign) throw otherInstallationError(port, foreign);
-  const missingHosts =
-    existing?.app === "lavish-axi" ? missingServerHosts(existing, hostsToServe(requiredHosts, duplicates)) : [];
-  if (existing && !shouldRestartServer(VERSION, existing, forceRestart) && missingHosts.length === 0) {
-    return adoptServer(baseUrl, duplicates, reloadKey);
-  }
-  let alsoListen = inheritedListenHosts([existing, ...duplicates.map((duplicate) => duplicate.health)], requiredHosts);
-  let unidentified = "";
+  const baseUrl = serverBaseUrl(port);
+  const existing = await fetchHealth(baseUrl);
   if (existing) {
-    if (!(await canControlServerOnPort(baseUrl, existing, listenerMatchesLavish))) {
-      throw new AxiError(`Port ${port} is occupied by a non-Lavish server`, "SERVER_ERROR", [
-        `Stop the process using port ${port}, or set LAVISH_AXI_PORT to another port`,
-      ]);
-    }
-    await stopDuplicateServers(duplicates, { reloadKey });
-    // Stale server from an older release is squatting on the port. Ask it to shut down
-    // gracefully so the upgraded client doesn't keep handing users an old chrome.
-    await requestShutdown(baseUrl, { reloadKey, reason: serverReplacementReason(VERSION, existing, forceRestart) });
-    const freed = await waitForPortFree(baseUrl, 2000);
-    if (!freed) {
-      // Pre-handshake servers (any release older than this change) don't expose /shutdown
-      // so the POST 404'd. Fall back to SIGTERM by PID so the very first upgrade still
-      // works, then keep waiting.
-      if (shouldKillProcessOnPort(VERSION, existing)) {
-        if (killLavishListener(baseUrl)) await waitForPortFree(baseUrl, 3000);
-        else unidentified = baseUrl;
-      }
-    }
+    assertOwnedServer(port, existing);
+    if (!shouldRestartServer(VERSION, existing, forceRestart)) return baseUrl;
+    const reason = serverReplacementReason(VERSION, existing, forceRestart);
+    const stopped = await stopOwnedServer(baseUrl, existing, { reloadKey, reason });
+    if (!stopped) throw new AxiError("The previous Lavish Editor server did not stop", "SERVER_ERROR");
   }
-  await startServer(port, { alsoListen });
-  const replacedForNetwork =
-    Boolean(existing) &&
-    existing.app === "lavish-axi" &&
-    existing.network_stale === true &&
-    !forceRestart &&
-    typeof existing.version === "string" &&
-    !isServerOlderThanCli(VERSION, existing.version);
-  let networkRestarted = replacedForNetwork;
-  let raceRestarted = false;
-  let deadline = Date.now() + 5000;
+  await startServer(port);
+  const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
-    const {
-      baseUrl: liveUrl,
-      health,
-      duplicates: liveDuplicates,
-      foreign: liveForeign,
-    } = await findRunningServer(port, { reconcileNetwork: true });
-    if (liveForeign) throw otherInstallationError(port, liveForeign);
-    const liveMissing =
-      health?.app === "lavish-axi" ? missingServerHosts(health, hostsToServe(requiredHosts, liveDuplicates)) : [];
-    // Once is the bound: every replacement carries the hosts of the server it replaces, so two CLIs
-    // that each need their own address converge on one server instead of replacing each other.
-    if (health && !shouldRestartServer(VERSION, health)) {
-      if (liveMissing.length === 0) return adoptServer(liveUrl, liveDuplicates, reloadKey);
-      if (raceRestarted) throw missingHostsError(port, liveMissing);
-    }
-    // Another daemon won the port while ours was starting (ours exits when a Lavish server already
-    // owns loopback) - an older release, or one missing an address this CLI needs. Retire it and
-    // start once more rather than wait it out.
-    if (health?.app === "lavish-axi" && health.network_stale !== true && !raceRestarted) {
-      raceRestarted = true;
-      alsoListen = inheritedListenHosts(
-        [health, ...liveDuplicates.map((duplicate) => duplicate.health)],
-        requiredHosts,
-        alsoListen,
-      );
-      await stopDuplicateServers(liveDuplicates, { reloadKey });
-      await requestShutdown(liveUrl, { reloadKey, reason: serverReplacementReason(VERSION, health) });
-      if (!(await waitForPortFree(liveUrl, 3000))) break;
-      await startServer(port, { alsoListen });
-      deadline = Date.now() + 5000;
-      continue;
-    }
-    if (health?.network_stale === true && health.app === "lavish-axi") {
-      if (networkRestarted) {
-        if (liveMissing.length > 0) throw missingHostsError(port, liveMissing);
-        return adoptServer(liveUrl, liveDuplicates, reloadKey);
-      }
-      alsoListen = inheritedListenHosts([health], requiredHosts, alsoListen);
-      await requestShutdown(liveUrl, { reloadKey, reason: "" });
-      if (!(await waitForPortFree(liveUrl, 3000))) break;
-      await startServer(port, { alsoListen });
-      networkRestarted = true;
-      deadline = Date.now() + 5000;
-      continue;
+    const health = await fetchHealth(baseUrl, HEALTH_PROBE_TIMEOUT_MS);
+    if (health) {
+      assertOwnedServer(port, health);
+      if (!shouldRestartServer(VERSION, health)) return baseUrl;
     }
     await delay(100);
   }
-  if (unidentified) throw unidentifiedListenerError(unidentified);
   throw new AxiError("Lavish Editor server did not start", "SERVER_ERROR", [
     `Run \`lavish-axi server --port ${port}\` to inspect server startup`,
   ]);
 }
 
-function missingHostsError(port, missingHosts) {
-  return new AxiError(
-    `The Lavish server on port ${port} does not serve ${missingHosts.join(", ")}, and replacing it did not stick`,
-    "SERVER_ERROR",
-    ["Run `lavish-axi stop`, then retry"],
-  );
-}
-
-// Pure helper so the upgrade-detection logic is unit-testable without spinning up HTTP.
-// Returns true when the running server is a different (or pre-handshake) version than
-// what this CLI was built with - i.e. the user just upgraded and the stale server needs
-// to step aside.
 export function shouldRestartServer(currentVersion, healthBody, forceRestart = false) {
   if (!healthBody || typeof healthBody !== "object") return false;
   if (forceRestart && healthBody.app === "lavish-axi") return true;
-  if (healthBody.network_stale === true && healthBody.app === "lavish-axi") return true;
   if (typeof healthBody.version !== "string" || healthBody.version === "") return true;
   return isServerOlderThanCli(currentVersion, healthBody.version);
 }
@@ -2104,68 +1288,48 @@ function localSourceServerExists() {
 }
 
 export function shouldKillProcessOnPort(currentVersion, healthBody) {
-  if (!healthBody || typeof healthBody !== "object") return false;
-  if (typeof healthBody.version !== "string" || healthBody.version === "") return true;
-  if (healthBody.app !== "lavish-axi") return false;
-  return isServerOlderThanCli(currentVersion, healthBody.version);
+  return healthBody?.app === "lavish-axi" && shouldRestartServer(currentVersion, healthBody);
 }
 
-async function canControlServerOnPort(baseUrl, healthBody, processMatchesLavish) {
-  if (!healthBody || typeof healthBody !== "object") return false;
-  if (healthBody.app === "lavish-axi") return true;
-  if (typeof healthBody.version === "string" && healthBody.version !== "") return false;
-  return processMatchesLavish(baseUrl);
-}
-
+// Direct sockets bypass environment proxies. node:http never follows redirects.
 /**
- * @param {string} baseUrl
- * @param {{ reconcileNetwork?: boolean, timeoutMs?: number }} [options]
+ * @param {string} url
+ * @param {{ method?: string, headers?: Record<string, string>, body?: string, signal?: AbortSignal }} [options]
+ * @returns {Promise<import("node:http").IncomingMessage>}
  */
-// Plain node:http with the socket destroyed on every exit path, not fetch: an aborted fetch leaves
-// its TCP connect running, and discovery dials every local address - including a Tailscale IPv6
-// address that silently drops connections to itself - so each CLI invocation lingered for the OS
-// connect timeout (~10s) after printing its result.
-function fetchHealth(baseUrl, { reconcileNetwork = false, timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS } = {}) {
-  return new Promise((resolve) => {
-    let settled = false;
-    /** @type {import("node:http").ClientRequest | null} */
-    let request = null;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      request?.destroy();
-      resolve(value);
-    };
-    const abort = () => finish(null);
-    const timer = setTimeout(abort, timeoutMs);
-    try {
-      const url = new URL(`${baseUrl}/health${reconcileNetwork ? "?reconcile_network=1" : ""}`);
-      request = httpGet(url, { agent: false }, (response) => {
-        let body = "";
-        response.setEncoding("utf8");
-        response.on("data", (chunk) => {
-          body += chunk;
-          if (body.length > MAX_HEALTH_BODY_BYTES) finish(null);
-        });
-        response.on("end", () => {
-          if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
-            finish(null);
-            return;
-          }
-          try {
-            finish(JSON.parse(body));
-          } catch {
-            finish(null);
-          }
-        });
-        response.on("error", abort);
-      });
-      request.on("error", abort);
-    } catch {
-      abort();
+function localRequest(url, { method = "GET", headers, body, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    if (target.protocol !== "http:" || target.hostname !== LOOPBACK_HOST || target.username || target.password) {
+      throw new AxiError("Only local Lavish Editor requests are allowed", "SERVER_ERROR");
     }
+    const request = httpRequest(target, { method, headers, signal, agent: false }, resolve);
+    request.on("error", reject);
+    request.end(body);
   });
+}
+
+function isSuccess(response) {
+  return response.statusCode >= 200 && response.statusCode < 300;
+}
+
+async function fetchHealth(baseUrl, timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS) {
+  try {
+    const response = await localRequest(`${baseUrl}/health`, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!isSuccess(response)) {
+      response.destroy();
+      return null;
+    }
+    let body = "";
+    response.setEncoding("utf8");
+    for await (const chunk of response) {
+      body += chunk;
+      if (body.length > MAX_HEALTH_BODY_BYTES) return null;
+    }
+    return JSON.parse(body);
+  } catch {
+    return null;
+  }
 }
 
 // `reason` is what every other open review page is told: this CLI has exactly two callers, and
@@ -2175,20 +1339,26 @@ async function requestShutdown(baseUrl, { reloadKey = "", reason = "" } = {}) {
   if (reloadKey) body.reload_key = reloadKey;
   if (reason) body.reason = reason;
   try {
-    await fetch(`${baseUrl}/shutdown`, {
+    const response = await localRequest(`${baseUrl}/shutdown`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(DEFAULT_HEALTH_TIMEOUT_MS),
     });
+    response.resume();
   } catch {
     // Best effort. If the server died before answering, the port will free up on its own.
   }
 }
 
-async function waitForPortFree(baseUrl, timeoutMs) {
+async function waitForPortFree(baseUrl, timeoutMs, previous) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (!(await fetchHealth(baseUrl))) return true;
+    const health = await fetchHealth(baseUrl);
+    if (!health) return true;
+    if (!isOwnedServer(health) || health.version !== previous.version) {
+      throw new AxiError("The listener changed during shutdown", "SERVER_ERROR");
+    }
     await delay(100);
   }
   return false;
@@ -2200,7 +1370,7 @@ async function waitForPortFree(baseUrl, timeoutMs) {
 function lavishListenerPids(baseUrl) {
   const { hostname, port } = new URL(baseUrl);
   try {
-    const listing = spawnSync("lsof", ["-t", `-iTCP@${hostname}:${port}`, "-sTCP:LISTEN"], { encoding: "utf8" });
+    const listing = spawnSync("lsof", ["-nP", "-t", `-iTCP@${hostname}:${port}`, "-sTCP:LISTEN"], { encoding: "utf8" });
     if (listing.status !== 0) return [];
     const pids = [];
     for (const line of listing.stdout.split("\n")) {
@@ -2215,13 +1385,7 @@ function lavishListenerPids(baseUrl) {
   }
 }
 
-function listenerMatchesLavish(baseUrl) {
-  return lavishListenerPids(baseUrl).length > 0;
-}
-
-// Last-resort fallback for the bootstrap upgrade case: a pre-handshake server is squatting on the
-// port and doesn't expose /shutdown, so its PID is resolved and SIGTERM'd. Reports whether a Lavish
-// process was found to signal.
+// Only an older, owned daemon that ignored /shutdown can reach this fallback.
 function killLavishListener(baseUrl) {
   const pids = lavishListenerPids(baseUrl);
   for (const pid of pids) {
@@ -2243,7 +1407,7 @@ function unidentifiedListenerError(baseUrl) {
   );
 }
 
-async function startServer(port, { alsoListen = [] } = {}) {
+async function startServer(port) {
   await ensureStateDir();
   const entry = resolveServerEntry();
   let logFd = null;
@@ -2254,7 +1418,6 @@ async function startServer(port, { alsoListen = [] } = {}) {
   }
   try {
     const args = [entry, "server", "--port", String(port)];
-    for (const host of alsoListen) args.push("--also-listen", host);
     const child = spawn(process.execPath, args, createServerSpawnOptions(logFd));
     child.unref();
   } finally {
@@ -2295,7 +1458,7 @@ export function createServerSpawnOptions(logFd = null) {
 
 /**
  * @param {string} url
- * @param {{ retries?: number, retryDelayMs?: number, onResponse?: ((response: Response) => void) | null, method?: string, headers?: Record<string, string>, body?: string }} [options]
+ * @param {{ retries?: number, retryDelayMs?: number, onResponse?: ((response: import("node:http").IncomingMessage) => void) | null, method?: string, headers?: Record<string, string>, body?: string }} [options]
  */
 export async function fetchJson(
   url,
@@ -2304,11 +1467,7 @@ export async function fetchJson(
   let response;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
-      response = await fetch(url, {
-        method,
-        ...(headers ? { headers } : {}),
-        ...(body === undefined ? {} : { body }),
-      });
+      response = await localRequest(url, { method, headers, body });
       break;
     } catch (error) {
       if (error instanceof AxiError) throw error;
@@ -2318,10 +1477,10 @@ export async function fetchJson(
   }
 
   if (!response) throw serverConnectionError();
-  if (!response.ok) {
+  if (!isSuccess(response)) {
     let payload = null;
     try {
-      payload = await response.json();
+      payload = JSON.parse(await readText(response));
     } catch {
       // Keep the generic transport error when the server did not send JSON.
     }
@@ -2332,18 +1491,18 @@ export async function fetchJson(
           ? ` (current listener: ${holder.label}; active for ${Math.max(0, holder.age_ms)}ms)`
           : "";
       const error = new AxiError(
-        `${payload.error || `Lavish Editor request failed: ${response.status}`}${holderDetail}`,
+        `${payload.error || `Lavish Editor request failed: ${response.statusCode}`}${holderDetail}`,
         payload.code,
         ["Use --takeover only when you intend to displace the current listener"],
       );
       if (holder) Object.assign(error, { holder });
       throw error;
     }
-    throw new AxiError(`Lavish Editor request failed: ${response.status}`, "SERVER_ERROR");
+    throw new AxiError(`Lavish Editor request failed: ${response.statusCode}`, "SERVER_ERROR");
   }
   onResponse?.(response);
   try {
-    return await response.json();
+    return JSON.parse(await readText(response));
   } catch {
     throw pollResponseInterruptedError();
   }
@@ -2352,7 +1511,7 @@ export async function fetchJson(
 async function postJson(url, body) {
   let response;
   try {
-    response = await fetch(url, {
+    response = await localRequest(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -2360,10 +1519,11 @@ async function postJson(url, body) {
   } catch {
     throw serverConnectionError();
   }
-  if (!response.ok) {
-    throw new AxiError(`Lavish Editor request failed: ${response.status}`, "SERVER_ERROR");
+  if (!isSuccess(response)) {
+    response.destroy();
+    throw new AxiError(`Lavish Editor request failed: ${response.statusCode}`, "SERVER_ERROR");
   }
-  return response.json();
+  return JSON.parse(await readText(response));
 }
 
 const AGENT_REPLY_RECEIPT_TIMEOUT_MS = 10_000;
@@ -2378,7 +1538,7 @@ export async function postAgentReply(url, text, file, { timeoutMs = AGENT_REPLY_
   const signal = AbortSignal.timeout(timeoutMs);
   let response;
   try {
-    response = await fetch(url, {
+    response = await localRequest(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ text }),
@@ -2387,28 +1547,28 @@ export async function postAgentReply(url, text, file, { timeoutMs = AGENT_REPLY_
   } catch {
     if (signal.aborted) throw agentReplyReceiptTimeoutError(file, timeoutMs);
     throw new AxiError("Lavish Editor server connection failed", "SERVER_ERROR", [
-      "Run `lavish-axi server --verbose` or inspect `~/.lavish-axi/server.log` (`LAVISH_AXI_STATE_DIR/server.log` when set) for server startup or crash diagnostics",
+      "Run `lavish-axi server --verbose` or inspect `~/.lavish-axi-local/server.log` (`LAVISH_AXI_STATE_DIR/server.log` when set) for server startup or crash diagnostics",
       `Re-run \`lavish-axi reply ${file} --agent-reply "<message>"\` after the server is reachable`,
     ]);
   }
   let payload = null;
   try {
-    payload = await response.json();
+    payload = JSON.parse(await readText(response));
   } catch {
     if (signal.aborted) throw agentReplyReceiptTimeoutError(file, timeoutMs);
   }
-  if (response.status === 404) {
+  if (response.statusCode === 404) {
     throw new AxiError("No active Lavish Editor session for this file", "NOT_FOUND", [
       `Run \`lavish-axi ${file}\` first`,
     ]);
   }
-  if (response.status === 409 && payload?.status === "ended") {
+  if (response.statusCode === 409 && payload?.status === "ended") {
     throw new AxiError("Lavish Editor session has ended; reply was not sent", "SESSION_ENDED", [
       createEndedNextStep(file, payload.ended_by),
     ]);
   }
-  if (!response.ok || payload?.status !== "sent") {
-    throw new AxiError(`Lavish Editor did not accept the agent reply (${response.status})`, "SERVER_ERROR", [
+  if (!isSuccess(response) || payload?.status !== "sent") {
+    throw new AxiError(`Lavish Editor did not accept the agent reply (${response.statusCode})`, "SERVER_ERROR", [
       `Confirm the session is open with \`lavish-axi ${file}\`, then re-run \`lavish-axi reply ${file}\``,
     ]);
   }
@@ -2420,7 +1580,7 @@ function agentReplyReceiptTimeoutError(file, timeoutMs) {
     `Lavish Editor did not confirm the agent reply within ${timeoutMs}ms, so acceptance is unknown`,
     "SERVER_ERROR",
     [
-      "Run `lavish-axi server --verbose` or inspect `~/.lavish-axi/server.log` (`LAVISH_AXI_STATE_DIR/server.log` when set) for server diagnostics",
+      "Run `lavish-axi server --verbose` or inspect `~/.lavish-axi-local/server.log` (`LAVISH_AXI_STATE_DIR/server.log` when set) for server diagnostics",
       `Check the Lavish Editor conversation for the reply before re-running \`lavish-axi reply ${file}\`, so it is not posted twice`,
     ],
   );
@@ -2428,14 +1588,14 @@ function agentReplyReceiptTimeoutError(file, timeoutMs) {
 
 function serverConnectionError() {
   return new AxiError("Lavish Editor server connection failed", "SERVER_ERROR", [
-    "Run `lavish-axi server --verbose` or inspect `~/.lavish-axi/server.log` (`LAVISH_AXI_STATE_DIR/server.log` when set) for server startup or crash diagnostics",
+    "Run `lavish-axi server --verbose` or inspect `~/.lavish-axi-local/server.log` (`LAVISH_AXI_STATE_DIR/server.log` when set) for server startup or crash diagnostics",
     "Re-run the last `lavish-axi poll <html-file>` command after the server is healthy",
   ]);
 }
 
 function pollResponseInterruptedError() {
   return new AxiError("Lavish Editor poll response was interrupted", "SERVER_ERROR", [
-    "Run `lavish-axi server --verbose` or inspect `~/.lavish-axi/server.log` (`LAVISH_AXI_STATE_DIR/server.log` when set) for server startup or crash diagnostics",
+    "Run `lavish-axi server --verbose` or inspect `~/.lavish-axi-local/server.log` (`LAVISH_AXI_STATE_DIR/server.log` when set) for server startup or crash diagnostics",
     "Re-run the last `lavish-axi poll <html-file>` command after the server is healthy",
   ]);
 }
@@ -2469,21 +1629,6 @@ function flagValue(args, flag) {
     if (arg.startsWith(`${flag}=`)) return arg.slice(flag.length + 1) || null;
   }
   return null;
-}
-
-function flagValues(args, flag) {
-  const values = [];
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === "--") break;
-    if (arg === flag && args[i + 1]) {
-      values.push(args[i + 1]);
-      i += 1;
-    } else if (arg.startsWith(`${flag}=`) && arg.length > flag.length + 1) {
-      values.push(arg.slice(flag.length + 1));
-    }
-  }
-  return values;
 }
 
 function inspectValueFlag(args, flag) {
@@ -2638,7 +1783,7 @@ export function getCommandHelp(command, { agent = "generic" } = {}) {
 }
 
 function createTopLevelHelp({ agent = "generic" } = {}) {
-  return `lavish-axi - Lavish Editor AXI\n\nUsage:\n  lavish-axi\n  lavish-axi <html-file> [--no-open] [--no-gate] [--reopen]\n  lavish-axi poll <html-file> [--owner <label>] [--takeover] [--agent-reply "..."] [--agent-reply-file <path>]\n  lavish-axi reply <html-file> (--agent-reply "..." | --agent-reply-file <path>)\n  lavish-axi end <html-file>\n  lavish-axi export <html-file> [--out <path>]\n  lavish-axi share <html-file> [--private | --password <pw>] [--token <t>]\n  lavish-axi share <html-file> --site <site_id> --update-key <key> [--private | --password <pw>]\n  lavish-axi share --unpublish --site <site_id> --update-key <key>\n  lavish-axi stop\n  lavish-axi playbook [playbook_id]\n  lavish-axi design\n  lavish-axi libraries [--search <text>] [--library <id>]\n  lavish-axi setup hooks\n  lavish-axi setup plugin\n\n${DESIGN_SYSTEM_HINT}\n\nNote: poll long-polls until the user sends feedback, ends the session, or leaves every review window disconnected past the reconnect grace period, staying silent while it waits - never kill it. Layout issues the browser detects are passive: they collect in the user's Layout issues inbox in the Lavish top bar and reach the agent only when the user selects them and queues the fixes, as an ordinary tag "layout-warnings" prompt. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} ${POLL_SEND_AND_END_RULE} Use \`lavish-axi reply\` when handing a result back without waiting for more feedback: it exits 0 only after the server accepts the reply, so the board stops showing Working. \`poll --agent-reply\` posts a reply and then keeps waiting.\n\n`;
+  return `lavish-axi - Lavish Editor AXI\n\nUsage:\n  lavish-axi\n  lavish-axi <html-file> [--no-open] [--no-gate] [--reopen]\n  lavish-axi poll <html-file> [--owner <label>] [--takeover] [--agent-reply "..."] [--agent-reply-file <path>]\n  lavish-axi reply <html-file> (--agent-reply "..." | --agent-reply-file <path>)\n  lavish-axi end <html-file>\n  lavish-axi export <html-file> [--out <path>]\n  lavish-axi stop\n  lavish-axi playbook [playbook_id]\n  lavish-axi design\n  lavish-axi libraries [--search <text>] [--library <id>]\n  lavish-axi setup hooks\n  lavish-axi setup plugin\n\n${DESIGN_SYSTEM_HINT}\n\nNote: poll long-polls until the user sends feedback, ends the session, or leaves every review window disconnected past the reconnect grace period, staying silent while it waits - never kill it. Layout issues the browser detects are passive: they collect in the user's Layout issues inbox in the Lavish top bar and reach the agent only when the user selects them and queues the fixes, as an ordinary tag "layout-warnings" prompt. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} ${POLL_SEND_AND_END_RULE} Use \`lavish-axi reply\` when handing a result back without waiting for more feedback: it exits 0 only after the server accepts the reply, so the board stops showing Working. \`poll --agent-reply\` posts a reply and then keeps waiting.\n\n`;
 }
 
 function createCommandHelp({ agent = "generic" } = {}) {
@@ -2647,14 +1792,13 @@ function createCommandHelp({ agent = "generic" } = {}) {
     poll: `Usage: lavish-axi poll <html-file> [--owner <label>] [--takeover] [--agent-reply "..."] [--agent-reply-file <path>]\n\nThis command exclusively long-polls for queued user prompts. Pass --owner <label> to make the active listener visible in session listings; --takeover displaces an existing listener, which receives LISTENER_REPLACED. A second poll without --takeover fails with LISTENER_ACTIVE instead of silently returning waiting.\n\nThis command long-polls indefinitely for queued user prompts. It stays silent while it waits - that is normal, never kill it. Browser-detected layout issues do NOT return this poll: they are filed passively in the user's Layout issues inbox and arrive as an ordinary tag "layout-warnings" prompt only after the user selects them and queues the fixes. Warning lifecycle: an issue stays unresolved and counted while queued, becomes recurring if a newer artifact revision still shows it, and is resolved only after a newer artifact load plus a complete diagnostic pass at the same viewport no longer detects it. A failed or incomplete pass preserves it as unverified rather than clearing it. The only response that arrives without user action is artifact_failures - a fatal failure that made the review surface itself unusable. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. In a Herdr-managed pane, set LAVISH_AXI_HERDR_CHIME=1 to request attention when the poll has entered its waiting state; unset it or use any other value to keep the current silent behavior. Notification failures never interrupt the poll. ${pollExecutionGuidance({ agent })} Use --agent-reply after applying prior feedback to display a concise response in Lavish Editor before waiting again. When you are handing a result back and are not about to long-poll, run \`lavish-axi reply <html-file> --agent-reply "..."\` instead: that command exits 0 only after the server accepts the reply, so the board stops showing Working without this poll staying open. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_HELP_POINTER} Do not combine --agent-reply with --agent-reply-file.\n\nExamples:\n  lavish-axi poll report.html --agent-reply "Renamed the payment step."\n  lavish-axi poll report.html --agent-reply-file reply.md\n  lavish-axi poll report.html --agent-reply-file -\n\n${POLL_SEND_AND_END_RULE}\n`,
     reply: `Usage: lavish-axi reply <html-file> (--agent-reply "..." | --agent-reply-file <path>)\n\nPost an agent reply to the open Lavish Editor session and exit once the server confirms it was accepted. Exit 0 only when the server answers that the reply was sent, which is when the board stops showing Working. If that answer does not arrive within ${AGENT_REPLY_RECEIPT_TIMEOUT_MS / 1000} seconds, exit non-zero with a timeout error. Use this when you are handing a result back and are not about to wait for more feedback. A reply also marks every note the poll delivered to you as Done in the reviewer's panel, so reply once you have handled them.\n\nUse \`lavish-axi poll <html-file> --agent-reply "..."\` instead when the reply should be followed by a long-poll. That command posts the reply and then keeps waiting, so it does not exit when the reply is accepted.\n\nPass exactly one of --agent-reply or --agent-reply-file. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_HELP_POINTER} Do not combine the two flags. An empty reply is refused.\n\nExamples:\n  lavish-axi reply report.html --agent-reply "Renamed the payment step."\n  lavish-axi reply report.html --agent-reply-file reply.md\n  lavish-axi reply report.html --agent-reply-file -\n`,
     end: `Usage: lavish-axi end <html-file>\n\nEnd a Lavish Editor session as the agent. A session ended this way still reopens normally on the next \`lavish-axi <html-file>\`, unlike a user ending it from the browser, which requires --reopen.\n`,
-    export: `Usage: lavish-axi export <html-file> [--out <path>]\n\nWrite a portable copy of an artifact: one HTML file with its LOCAL assets inlined (relative-path stylesheets, scripts, images, and fonts become inline <style>/<script> blocks and data URIs). Remote CDN/font references (https URLs) are left as links for the browser to load, so the file needs network to render those. Lavish makes no outbound requests - it only reads local files, confined to the artifact's directory. Defaults to writing <name>.export.html next to the source; pass --out to choose a path. The Lavish annotation SDK is never included in an export.\n`,
-    share: `Usage:\n  lavish-axi share <html-file> [--private | --password <pw>] [--token <t>]\n  lavish-axi share <html-file> --site <site_id> --update-key <key> [--private | --password <pw>]\n  lavish-axi share --unpublish --site <site_id> --update-key <key>\n\nPublish the artifact on ht-ml.app (https://ht-ml.app), a third-party hosting service not part of Lavish, and print a visitable URL. Shares are PUBLIC by default: anyone with the link can open the page, and it may be indexed or scraped. Pass --private to publish a PRIVATE page behind a generated password, returned once in the output - give it to the user with the URL and tell them it is a shared secret. Pass --password <pw> instead when the user chose the password; it is never echoed back. Builds the same local-inlined HTML as 'export' (local assets inlined; remote CDN/font URLs left as links and are not blocked by CSP on ht-ml.app, but still load over the viewer's network), then POSTs it to ht-ml.app's /v1 API. Creating a site needs no account or API key. The response includes the url plus a secret update_key (shown once) for changing the page later.\n\n--site <site_id> with --update-key <key> republishes an existing page in place: same URL, new HTML. On a republish the password is left alone unless you pass --private (rotate to a new generated one) or --password <pw> (set one). There is no way to make a private page public again: ht-ml.app accepts a request to clear a password and silently ignores it, so Lavish does not offer one rather than reporting a page as public while it is still gated. Locking a page that was PUBLIC is also not instant at ht-ml.app's CDN: it was observed still answering uncredentialed requests for minutes after the password was set, so do not tell the user a newly gated page is unreachable right away (a page that was already private has no such cached copy).\n\n--unpublish takes the same credentials and no file. ht-ml.app has NO delete endpoint, so this replaces the page with a short placeholder and locks it behind a random password that is immediately discarded; the URL still resolves and the host still holds what was published. Say that to the user rather than calling it deleted. The update_key still works, so republishing with --private brings the page back behind a new password.\n\nA value flag given an empty or whitespace-only value is REFUSED rather than acted on: an unquoted shell variable that is unset makes \`--password $PW\` an empty password, which the host treats as none and would publish a PUBLIC page while you believed it was gated. Quote the value, or pass --private to have Lavish generate one.\n\nSet LAVISH_AXI_HTML_APP_TOKEN (or pass --token) to attach an optional bearer token when CREATING a page; it is never required. A republish (--site/--update-key) or --unpublish rejects --token, because the update_key is what the Authorization header carries there. The annotation SDK is never included.\n`,
+    export: `Usage: lavish-axi export <html-file> [--out <path>]\n\nWrite a portable copy of an artifact: one HTML file with its LOCAL assets inlined (relative-path stylesheets, scripts, images, and fonts become inline <style>/<script> blocks and data URIs). Lavish reads local files only. It preserves remote references in the source without fetching them. Opening the export outside Lavish can contact those sites. Defaults to writing <name>.export.html next to the source; pass --out to choose a path. The Lavish annotation SDK is never included in an export.\n`,
     stop: `Usage: lavish-axi stop [--port <port>]\n\nShut down the background Lavish Editor server. The server also stops itself when no browser or poll has been connected for a while (LAVISH_AXI_IDLE_TIMEOUT_MS, default 30m) and immediately when the last session ends with nothing connected.\n`,
     playbook: `Usage: lavish-axi playbook [playbook_id]\n\nList focused artifact guidance playbooks, or show one playbook by ID. Known IDs: diagram, table, comparison, plan, code, input, explanation, slides.\n\n${PLAYBOOK_ROUTER_HELP}\n\nExamples:\n  lavish-axi playbook\n  lavish-axi playbook diagram\n  lavish-axi playbook input\n`,
-    libraries: `Usage: lavish-axi libraries [--search <text>] [--library <id>]\n\nList the Excalidraw libraries (.excalidrawlib files) the user copied into ~/.lavish-axi/excalidraw-libraries, or LAVISH_AXI_STATE_DIR/excalidraw-libraries when set. Their items appear in every whiteboard's library panel. --search lists item refs whose ref contains every search word; --library lists one library's item refs. Lavish only reads this directory and never downloads libraries.\n\nExamples:\n  lavish-axi libraries\n  lavish-axi libraries --search lambda\n  lavish-axi libraries --library aws-architecture-icons\n`,
-    design: `Usage: lavish-axi design\n\nShow a copy-pasteable CDN snippet for Tailwind CSS browser runtime v4 + DaisyUI v5 + themes, the whiteboard (Mermaid) opt-in snippet, a content-to-playbook router, an optional layout safety CSS snippet, plus technical reference for DaisyUI components. ${PLAYBOOK_ROUTER_HELP} Lavish artifacts stay portable HTML. This CDN snippet is the design fallback, not the default: inspect the subject project before falling back, and paste the layout safety CSS only when useful for dense nested grid/flex layouts, badges, wide fonts, or local media. ${DESIGN_PRIORITY_RULE}\n`,
-    setup: `Usage: lavish-axi setup hooks\n       lavish-axi setup plugin\n\nhooks: install or repair agent SessionStart hooks for lavish-axi ambient context in Claude Code, Codex, OpenCode, and GitHub Copilot CLI. Restart your agent session afterward to receive the context. This is the primary integration - it carries live session state.\n\nplugin: register the installed lavish-axi package as an Agent Plugin (agent-plugins.org) in VS Code, Cursor, and GitHub Copilot CLI. The installed package directory is itself the plugin root, so nothing is downloaded and no marketplace is involved. Reload each client afterward. Codex users should use \`setup hooks\` instead.\n\nBoth actions are explicit opt-in, idempotent, and repair a stale path after a reinstall.\n`,
-    server: `Usage: lavish-axi server [--port 4387] [--verbose] [--also-listen <host>...]\n\nRun the local Lavish Editor server. Pass --verbose (or set LAVISH_AXI_DEBUG=1) to log session and watcher events to stderr. Detached server output is appended to ~/.lavish-axi/server.log, or LAVISH_AXI_STATE_DIR/server.log when set, for startup and crash diagnostics.\n\nBy default Lavish binds to 127.0.0.1 and, when Tailscale is running, this machine's Tailscale IPv4. Any explicit LAVISH_AXI_HOST overrides automatic Tailscale binding; wildcard values such as 0.0.0.0 or :: are restricted to loopback. An explicit non-wildcard LAVISH_AXI_HOST sets the bind address, and the server also listens on 127.0.0.1 so every local CLI finds it; --also-listen adds further concrete addresses (the CLI passes it when it replaces a server, to keep every address the old one served). An address that cannot be bound is retried in the background and reported as network_warning. Binding beyond loopback exposes an unauthenticated server that can read and serve arbitrary local files to anything that can reach it, so only do so on a trusted network. With automatic binding enabled, a successfully bound Tailscale listener uses its MagicDNS name in generated session links; otherwise LAVISH_AXI_LINK_HOST can set the link hostname. See README's Allowed hosts section for session-link origins and Host allowlisting. LAVISH_AXI_NO_OPEN=1 (or --no-open) suppresses the local browser launch.\n`,
+    libraries: `Usage: lavish-axi libraries [--search <text>] [--library <id>]\n\nList the Excalidraw libraries (.excalidrawlib files) the user copied into ~/.lavish-axi-local/excalidraw-libraries, or LAVISH_AXI_STATE_DIR/excalidraw-libraries when set. Their items appear in every whiteboard's library panel. --search lists item refs whose ref contains every search word; --library lists one library's item refs. Lavish only reads this directory and never downloads libraries.\n\nExamples:\n  lavish-axi libraries\n  lavish-axi libraries --search lambda\n  lavish-axi libraries --library aws-architecture-icons\n`,
+    design: `Usage: lavish-axi design\n\nShow optional local /design/ snippets for Tailwind CSS, DaisyUI and Mermaid, layout guidance, and a content-to-playbook router. ${PLAYBOOK_ROUTER_HELP} DaisyUI is a fallback, not the default: inspect the subject project first. Run \`lavish-axi export <html-file>\` to inline local assets in a portable copy. ${DESIGN_PRIORITY_RULE}\n`,
+    setup: `Usage: lavish-axi setup hooks\n       lavish-axi setup plugin\n\nhooks: install or repair agent SessionStart hooks for lavish-axi ambient context in Claude Code, Codex, OpenCode, and GitHub Copilot CLI. Setup leaves Codex settings unchanged. If you disabled hooks in Codex, you must enable them yourself to receive context. Restart your agent session afterward to receive the context. This is the primary integration - it carries live session state.\n\nplugin: register the installed lavish-axi package as an Agent Plugin (agent-plugins.org) in VS Code, Cursor, and GitHub Copilot CLI. The installed package directory is itself the plugin root, so nothing is downloaded and no marketplace is involved. Reload each client afterward. Codex users should use \`setup hooks\` instead.\n\nBoth actions are explicit opt-in, idempotent, and repair a stale path after a reinstall.\n`,
+    server: `Usage: lavish-axi server [--port 4387] [--verbose]\n\nRun the Lavish Editor server on 127.0.0.1 only. Pass --verbose (or set LAVISH_AXI_DEBUG=1) to log session and watcher events to stderr. Detached server output goes to ~/.lavish-axi-local/server.log or LAVISH_AXI_STATE_DIR/server.log when set. LAVISH_AXI_NO_OPEN=1 (or --no-open) suppresses the browser launch.\n`,
   };
 }
 

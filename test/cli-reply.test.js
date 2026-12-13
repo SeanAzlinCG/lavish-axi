@@ -9,9 +9,6 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import WebSocket from "ws";
 
-process.env.LAVISH_AXI_HOST = "127.0.0.1";
-process.env.LAVISH_AXI_LINK_HOST = "127.0.0.1";
-
 import { postAgentReply, VERSION } from "../src/cli.js";
 import { serve } from "../src/server.js";
 import { canonicalFile, sessionKey } from "../src/session-store.js";
@@ -60,9 +57,6 @@ function cliEnv(stateDir, port) {
     ...process.env,
     LAVISH_AXI_STATE_DIR: stateDir,
     LAVISH_AXI_PORT: String(port),
-    LAVISH_AXI_HOST: "127.0.0.1",
-    LAVISH_AXI_LINK_HOST: "127.0.0.1",
-    LAVISH_AXI_TELEMETRY: "0",
     LAVISH_AXI_NO_OPEN: "1",
   };
 }
@@ -121,7 +115,6 @@ async function withArtifact(fn, { open = true } = {}) {
   const stateFile = path.join(stateDir, "state.json");
   const server = await serve({
     port: 0,
-    host: "127.0.0.1",
     stateFile,
     version: VERSION,
   });
@@ -425,7 +418,7 @@ test("reply fails with a timeout when the server stalls before headers or mid-bo
       const started = Date.now();
       await assert.rejects(
         postAgentReply(`http://127.0.0.1:${port}${stage}`, "stalled", "/tmp/artifact.html", { timeoutMs: 300 }),
-        (/** @type {import("axi-sdk-js").AxiError} */ error) => {
+        (/** @type {import("../vendor/axi-sdk-js/index.js").AxiError} */ error) => {
           assert.equal(error.code, "SERVER_ERROR");
           assert.match(error.message, /did not confirm the agent reply within 300ms/);
           assert.ok(error.suggestions.some((hint) => hint.includes("lavish-axi reply /tmp/artifact.html")));

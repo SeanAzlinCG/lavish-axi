@@ -1,8 +1,8 @@
 // The conversation transcript's two shapes: what a prompt becomes when it enters `session.chat`
 // (`chatEntryForPrompt`), and how a stored entry is rendered for the chrome (`serializeChat`,
 // `renderChatMarkdown`). Both live on the server because `chrome-client.js` is served as a raw
-// file and cannot import modules - the same reason layout-warning display strings and share
-// passwords are computed server-side. State keeps only text; `html` exists only on the wire, and
+// file and cannot import modules - the same reason layout-warning display strings
+// are computed server-side. State keeps only text; `html` exists only on the wire, and
 // only for agent entries: a reviewer's own words are never parsed.
 
 // `session.chat` lives in state.json, which is rewritten wholesale on every store operation, so

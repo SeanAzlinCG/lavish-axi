@@ -127,7 +127,7 @@ export const PLAYBOOKS = [
     use_when: "Render source code, code files, patches, PR diffs, and before/after code inside Lavish artifacts",
     choose: [
       "Use this whenever an artifact shows source code: a snippet, full file, patch, PR diff, local change set, or before/after code.",
-      "Use File for one code file, FileDiff for old/new versions or parsed patch metadata, and CodeView only when several files or diffs need coordinated navigation.",
+      "Use <pre><code> for source files and unified patches. Label the before and after panes of a split diff.",
       "Choose split layout for careful side-by-side review when width allows; choose unified layout when space is tight, changes are mostly additive, or mobile readability matters.",
     ],
     structure: [
@@ -136,51 +136,29 @@ export const PLAYBOOKS = [
       "For multi-file changes, group files by user-facing area or task instead of dumping a raw patch in repository order.",
     ],
     design_rules: [
-      `Rendering MUST use @pierre/diffs, not hand-rolled <pre> blocks or another diff library. This verified no-build standalone HTML snippet renders one file and one split diff from esm.sh:
+      `Render code offline as selectable HTML. Keep the patch markers so changes are clear without color:
 \`\`\`html
-<div id="file"></div>
-<div id="diff"></div>
-<script type="module">
-  import { File, FileDiff } from "https://esm.sh/@pierre/diffs@1.2.10?bundle";
-
-  const theme = { light: "github-light", dark: "github-dark" };
-  const options = { theme, themeType: "dark", overflow: "wrap" };
-  const oldFile = {
-    name: "src/greeting.ts",
-    contents: "export function greet(name: string) {\\n  return \\"Hello \\" + name;\\n}\\n\\nconsole.log(greet(\\"Lavish\\"));\\n",
-  };
-  const newFile = {
-    name: "src/greeting.ts",
-    contents: "export function greet(name: string) {\\n  return \\"Hello, \\" + name + \\"!\\";\\n}\\n\\nconsole.log(greet(\\"Lavish\\"));\\n",
-  };
-
-  new File(options).render({
-    containerWrapper: document.querySelector("#file"),
-    file: newFile,
-  });
-
-  new FileDiff({ ...options, diffStyle: "split" }).render({
-    containerWrapper: document.querySelector("#diff"),
-    oldFile,
-    newFile,
-  });
-
-</script>
+<figure>
+  <figcaption>src/greeting.ts · greet</figcaption>
+  <pre style="white-space: pre-wrap; overflow-wrap: anywhere"><code> export function greet(name: string) {
+<del id="greet-old-2">-  return "Hello " + name;</del>
+<ins id="greet-new-2">+  return "Hello, " + name + "!";</ins>
+ }</code></pre>
+</figure>
 \`\`\``,
-      "Pick a Shiki theme pair that matches the artifact's DaisyUI or Tailwind direction and light or dark mode; replace the GitHub pair above when the page is not GitHub-like.",
-      'Use FileDiff diffStyle: "split" for side-by-side review and diffStyle: "unified" for stacked reading; keep overflow: "wrap" unless horizontal alignment is essential.',
-      "Use @pierre/diffs line annotations, selections, and headers when calling out specific lines so notes stay attached to code.",
+      "Escape &, < and > in source text before embedding it in HTML. For dynamic content, assign textContent instead of innerHTML.",
+      "Use stable ids for annotated lines and hunks. Inherit the page's theme and wrap long lines unless horizontal alignment is essential.",
     ],
     pitfalls: [
-      "Do not render code as static screenshots, plain <pre> blocks, or markdown pasted into HTML.",
-      "Do not choose an arbitrary default Shiki theme that clashes with the page palette or dark mode.",
+      "Do not paste unescaped code into <pre> blocks. The browser still parses tags inside them.",
+      "Avoid screenshots of code. Reviewers need to select and annotate the text.",
       "Do not show huge unrelated files when a focused render range, parsed patch file, or grouped summary would be clearer.",
       "Do not separate a claim from the code lines that prove it.",
     ],
     lavish_notes: [
       "A Lavish code artifact should make each file, hunk, and relevant line easy to annotate precisely.",
       "When a user action should trigger a fix, queue prompts that name the file path, line range, and desired change.",
-      "If the artifact combines code with a plan, table, or comparison, read those playbooks too and keep @pierre/diffs responsible for the code surface.",
+      "If the artifact combines code with a plan, table, or comparison, read those playbooks too.",
     ],
   },
   {

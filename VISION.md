@@ -57,7 +57,7 @@ Lavish keeps its own files in its own places and never modifies a file the user 
 The review loop runs on the user's machine, and anything that leaves it is opt-in, named, and disclosed at the moment it happens.
 Lavish reviews HTML, and it does not adopt Markdown, PDFs, or images by wrapping them in a page that has no saved file behind it.
 It is one person and one agent, however many windows or screens that person uses; it is not a place for two people to collaborate with each other.
-It is not a hosting service, and publishing goes to a named third party that is never on by default.
+It serves reviews on loopback and exports local HTML files.
 It expects to run inside an agent harness, and the long poll is how that harness holds a continuous session; Lavish does not launch, drive, or supervise the agent itself.
 It is not an MCP server and it has no marketplace, because the CLI is already the agent interface and an installed copy is already complete.
 It does not translate a whiteboard back into Mermaid, and it does not repair artifacts on the user's behalf.

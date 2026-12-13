@@ -31,5 +31,5 @@ tracks the _page_ background, not the OS setting.
 ## Reproduce
 
 `before.html` reproduces the fixed-theme behavior and `after.html` embeds the shipped theme-aware
-snippet verbatim (`src/design-reference.js` `MERMAID_CDN_SNIPPET`). Open either with
+snippet verbatim (`src/design-reference.js` `MERMAID_SNIPPET`). Open either with
 `lavish-axi <file>` and toggle Dark/Light.

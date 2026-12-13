@@ -1,9 +1,8 @@
 import crypto from "node:crypto";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { existsSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
-import { createServer, get as httpGet } from "node:http";
-import { isIP } from "node:net";
+import { createServer } from "node:http";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,35 +47,14 @@ import {
   saveWhiteboard,
   writeWhiteboardFeedbackFiles,
 } from "./whiteboard-store.js";
-import {
-  buildSelfContainedHtml,
-  exportFileName,
-  exportWarningSummaries,
-  splitExportWarnings,
-} from "./export-bundle.js";
-import { hostRejectedShareWrite, publishedDespiteError, publishToHtmlApp } from "./html-app.js";
+import { buildSelfContainedHtml, exportFileName, splitExportWarnings } from "./export-bundle.js";
 import { serializeChat, serializeChatAckIds, serializeChatSync } from "./chat-messages.js";
 import { formatServerLogLine, serverStdioIsTimestamped } from "./server-log.js";
 import { injectLavishSdk } from "./html-transform.js";
-import {
-  bindHost,
-  extraAllowedHosts,
-  hostForUrl,
-  IPV6_LOOPBACK_HOST,
-  isWildcardHost,
-  LOOPBACK_HOST,
-  publicOrigin,
-  resolveConcreteListenHosts,
-  resolveLinkHost,
-  resolveListenHosts,
-  sanitizeListenHosts,
-  stateId,
-} from "./paths.js";
-import { detectTailscale } from "./tailscale.js";
+import { LOOPBACK_HOST, stateId } from "./paths.js";
 import { artifactTreeRoot, isArtifactPathError, isHtmlPath, resolveAllowedArtifactFile } from "./artifact-path.js";
 import { canonicalFile, SessionStore, sessionKey } from "./session-store.js";
 import { AsyncMutex } from "./async-mutex.js";
-import { generateSharePassword } from "./share-password.js";
 import {
   ACCEPTED_IMAGE_MIME,
   isValidAttachmentKey,
@@ -106,22 +84,19 @@ const designAssetUrls = {
     source: new URL("../node_modules/@tailwindcss/browser/dist/index.global.js", import.meta.url),
     type: "application/javascript",
   },
+  "mermaid.js": {
+    packaged: new URL("./design/mermaid.js", import.meta.url),
+    source: new URL("../node_modules/mermaid/dist/mermaid.min.js", import.meta.url),
+    type: "application/javascript",
+  },
 };
 
 const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60_000;
 const WHITEBOARD_CHANNEL_TOKEN_TTL_MS = 5 * 60_000;
-const NETWORK_RECONCILE_CACHE_MS = 1_000;
-// Every concrete address gets this retry budget, not just the Tailscale one: an interface that is
-// still coming up fails the same way whichever host names it, and the single-pinned-host case has
-// no second listener to fall back on.
+// A local restart may race the previous listener's shutdown.
 const BIND_RETRY_DELAYS_MS = [100, 250, 500];
-// A requested address that still has not bound after that budget is retried in the background for
-// the life of the process (the last delay repeats), so a tailnet address held by a stale daemon or
-// absent while Tailscale restarts comes back without anyone restarting Lavish.
-const BIND_RECOVERY_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
-const LOOPBACK_OWNER_PROBE_TIMEOUT_MS = 500;
 const WEBSOCKET_CLOSE_GRACE_MS = 250;
-// A half-open socket (a slept laptop, a dropped tailnet path) never emits `close`, so without an
+// A half-open socket (e.g. after sleep) never emits `close`, so without an
 // application-level ping the server keeps counting a reviewer who is gone - which silently
 // suppresses idle shutdown and makes presence wrong. Reaped on the next heartbeat after one
 // unanswered ping.
@@ -130,7 +105,7 @@ const DEFAULT_BROWSER_DISCONNECT_GRACE_MS = 10_000;
 // An escaped popup can navigate to an artifact-owned HTML or SVG asset on the
 // server origin. Keep every artifact response sandboxed at the response layer
 // so active documents stay opaque-origin even when they are top-level.
-const ARTIFACT_CONTENT_SECURITY_POLICY =
+const ARTIFACT_SANDBOX =
   "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads";
 // Sweep orphaned/expired attachments periodically, not just at startup: a
 // detached server can run for days, and an upload whose /prompts follow-up never
@@ -274,8 +249,7 @@ export function resolveIdleTimeoutMs(env = process.env) {
 }
 
 // How long an active poll waits for a review page to reconnect after the last one drops before it
-// returns browser_disconnected. A phone that locks or backgrounds the tab drops its socket, so the
-// 10s default can be too short there. Set LAVISH_AXI_DISCONNECT_GRACE_MS to a custom millisecond
+// returns browser_disconnected. Set LAVISH_AXI_DISCONNECT_GRACE_MS to a custom millisecond
 // budget, or to 0/off so a disconnect never releases the poll (only feedback, an end, or its own
 // timeout does). Both resolvers clamp to 2147483647 ms, setTimeout's maximum; a larger delay would
 // overflow and fire after about 1 ms.
@@ -302,52 +276,13 @@ export async function serve({
   liveEventHeartbeatMs = LIVE_EVENT_HEARTBEAT_MS,
   browserDisconnectGraceMs = resolveBrowserDisconnectGraceMs(env),
   idleTimeoutMs = resolveIdleTimeoutMs(),
-  host = bindHost(env),
-  hosts,
-  linkHost: linkHostName,
-  allowedHosts,
-  detectTailscale: detectTailscaleFn,
-  lookupHost,
-  extraListenHosts = [],
-  bindRecoveryDelaysMs = BIND_RECOVERY_DELAYS_MS,
   whiteboardAssetsDir = defaultWhiteboardAssetsDir(),
 } = {}) {
-  const publicUrl = publicOrigin(env);
-  const publicHostname = publicUrl ? hostnameFromHostHeader(new URL(publicUrl).host) : null;
   // Keep the transport dependency off fast metadata paths such as `--version`.
   const { WebSocket, WebSocketServer } = await import("ws");
-  const extraHosts = [...(allowedHosts ?? extraAllowedHosts(env)), ...(publicHostname ? [publicHostname] : [])];
-  const envHost = env.LAVISH_AXI_HOST?.trim();
-  const autoTailscale = !envHost;
-  const detect = detectTailscaleFn === undefined ? detectTailscale : detectTailscaleFn;
-  const tailscale = !hosts?.length && autoTailscale && typeof detect === "function" ? await detect() : null;
-  const requestedListenHosts = sanitizeListenHosts(
-    hosts?.length
-      ? [...hosts, ...extraListenHosts]
-      : resolveListenHosts({ host, env, tailscale, extraHosts: extraListenHosts }),
-  );
-  const lookupOptions = lookupHost ? { lookup: lookupHost } : {};
-  const listenHosts = await resolveConcreteListenHosts(requestedListenHosts, {
-    ...lookupOptions,
-    keepUnresolved: true,
-  });
-  const activeTailscaleNetwork = tailscaleNetworkKey(tailscale);
   const serverStateId = stateId(stateFile);
-  const serverProcessId = crypto.randomUUID();
-  let tailscalePhoneReady = false;
-  let tailscaleDetectionWarning = typeof tailscale?.warning === "string" ? tailscale.warning : "";
-  // Requested addresses that have not bound yet, with the last error for each. Background recovery
-  // keeps retrying them and every surface that reports network health reads them from here, so a
-  // failed tailnet bind is never just one log line nobody sees.
-  /** @type {Map<string, Error>} */
-  const pendingBinds = new Map();
-  let resolvedLinkHost = linkHostName ?? resolveLinkHost({ env, tailscale, fallbackHost: host });
-  // Declared before anything listens: a live-event client or /shutdown can reach these handlers
-  // the moment the first listener binds, while later addresses are still retrying. Declaring them
-  // after the bind loop made that window a TDZ ReferenceError that crashed restarted servers.
   let idleTimer = null;
   let attachmentSweepTimer = null;
-  let bindRecoveryTimer = null;
   const app = express();
   const store = new SessionStore(stateFile);
   const events = new EventEmitter();
@@ -373,14 +308,7 @@ export async function serve({
       ? log
       : (line) => process.stderr.write(`${serverStdioIsTimestamped() ? line : formatServerLogLine(line)}\n`);
   const logEvent = verbose ? (line) => writeLog(`[lavish] ${line}`) : null;
-  if (tailscaleDetectionWarning) writeLog(`[lavish] WARNING: ${tailscaleDetectionWarning}`);
-  let publicPort = port;
-  let serverReady = false;
-  let networkReconcileCheckedAt = 0;
-  let cachedNetworkStale = false;
   let shuttingDown = false;
-  /** @type {Promise<boolean> | null} */
-  let networkReconcilePromise = null;
 
   function broadcastLiveEvent(type, key, data = {}) {
     for (const [client, clientKey] of liveEventClients) {
@@ -469,75 +397,6 @@ export async function serve({
     client.sendEvent("agent-presence", presenceEventData(key, presence, activePolls, deliveredFeedback));
     // A connection that attaches after the live end event still needs the terminal snapshot.
     if (session?.status === "ended") client.sendEvent("ended", { ended_by: session.ended_by || null });
-  }
-
-  function networkWarningField() {
-    const networkWarning = currentNetworkWarning();
-    return networkWarning ? { network_warning: networkWarning } : {};
-  }
-
-  function describeBindFailure(listenHost, error) {
-    const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
-    const why =
-      code === "EADDRINUSE"
-        ? "EADDRINUSE: another process is already listening there"
-        : code === "EADDRNOTAVAIL"
-          ? "EADDRNOTAVAIL: that address is not on this machine right now"
-          : code === "ENOTFOUND" || code === "EAI_AGAIN"
-            ? `${code}: that name does not resolve right now`
-            : code || (error instanceof Error ? error.message : String(error));
-    const address = `${hostForUrl(listenHost)}:${publicPort || port}`;
-    const reachable = `Lavish remains available on ${boundHosts.map((bound) => hostForUrl(bound)).join(", ") || "loopback"}`;
-    if (listenHost === tailscale?.ipv4) {
-      return `Tailscale binding failed for ${address} (${why}); there is no phone access and tailnet review links do not load. ${reachable} and keeps retrying the tailnet address in the background.`;
-    }
-    const fellBack = boundHosts.length > 0 && boundHosts.every((bound) => bound === LOOPBACK_HOST);
-    return `Could not bind ${address} (${why}); ${fellBack ? "Lavish fell back to loopback and is" : "Lavish is"} not reachable at that address. ${reachable} and keeps retrying ${hostForUrl(listenHost)} in the background.`;
-  }
-
-  // Everything that reports network health reads this, so the warning appears and clears with the
-  // bind state instead of being stamped once at startup.
-  function currentNetworkWarning() {
-    return [
-      tailscaleDetectionWarning,
-      ...[...pendingBinds].map(([listenHost, error]) => describeBindFailure(listenHost, error)),
-    ]
-      .filter(Boolean)
-      .join(" ");
-  }
-
-  // A requested address that failed to bind is recovered in this process (retried now, and in the
-  // background), never by reporting the server stale: a restart cannot free a port another process
-  // holds, and it would drop every live review connection for an address that comes back on its own.
-  async function reconcileNetwork() {
-    await retryPendingBinds();
-    if (!(autoTailscale && typeof detect === "function")) return false;
-    return reconcileTailscaleNetwork();
-  }
-
-  async function reconcileTailscaleNetwork() {
-    if (Date.now() - networkReconcileCheckedAt < NETWORK_RECONCILE_CACHE_MS) return cachedNetworkStale;
-    if (networkReconcilePromise) return networkReconcilePromise;
-    networkReconcilePromise = (async () => {
-      try {
-        const detectedTailscale = await detect();
-        const detectedNetwork = tailscaleNetworkKey(detectedTailscale);
-        const stale = detectedNetwork !== activeTailscaleNetwork;
-        if (stale) {
-          tailscaleDetectionWarning = typeof detectedTailscale?.warning === "string" ? detectedTailscale.warning : "";
-        }
-        return stale;
-      } catch {
-        return false;
-      }
-    })();
-    try {
-      cachedNetworkStale = await networkReconcilePromise;
-      networkReconcileCheckedAt = Date.now();
-      return cachedNetworkStale;
-    } finally {
-      networkReconcilePromise = null;
-    }
   }
 
   function finishFeedbackDelivery(key, result) {
@@ -639,39 +498,18 @@ export async function serve({
   const loadExcalidrawLibraries = createExcalidrawLibraryCache();
   const libraryDir = excalidrawLibrariesDir(whiteboardStateRoot);
 
-  // DNS-rebinding guard. isSameOriginRequest (used on /share and the whiteboard
-  // write routes) stops classic cross-origin CSRF but NOT DNS rebinding: a page
-  // that rebinds its own domain to this loopback port sends that domain in both
-  // Origin and Host, so the two still match. The robust defense is a Host-header
-  // allowlist - a rebound browser carries the attacker's domain in Host, which is
-  // never one of the hostnames this server answers to.
-  //
-  // Loopback names are always accepted. Binding to a concrete interface
-  // (LAVISH_AXI_HOST) or naming a link host (LAVISH_AXI_LINK_HOST) adds that host,
-  // so an operator who intentionally exposes the server on a specific interface
-  // keeps rebinding protection while their chosen hostname works. Additional
-  // names (a reverse-proxy hostname, extra interfaces) are an explicit opt-in via
-  // LAVISH_AXI_ALLOWED_HOSTS; a lone "*" there disables the guard for operators
-  // who front the server with their own authentication. When a reverse proxy sits
-  // in front, X-Forwarded-Host is validated too (see isAllowedRequestHost).
-  //
-  // This guard is installed as the first middleware so every route - including the
-  // attachment upload/fetch/remove endpoints below - is behind the Host allowlist.
-  // The mutating-route origin/Referer guard is installed immediately after.
-  const allowedHostnames = buildAllowedHostnames({
-    host: requestedListenHosts[0],
-    hosts: [...requestedListenHosts, ...listenHosts],
-    linkHost: resolvedLinkHost,
-    allowedHosts: extraHosts,
-  });
-  const allowAnyHostname = allowsAllHosts(extraHosts);
+  // Match the actual listener, never an authority supplied by a proxy or a rebound DNS name.
+  function isAllowedRequestHost(req) {
+    return req.headers.host === authority && !req.headers["x-forwarded-host"] && !req.headers["x-forwarded-proto"];
+  }
 
-  function linkOrigin() {
-    return publicUrl ?? `http://${hostForUrl(resolvedLinkHost)}:${publicPort}`;
+  function isSameOriginRequest(req) {
+    if (req.headers.origin !== undefined) return req.headers.origin === origin;
+    const referer = req.headers.referer;
+    return Boolean(referer) && normalizeOrigin(referer) === origin;
   }
 
   function workingUrlFor(req, { includeSessionPath = true } = {}) {
-    const origin = linkOrigin();
     if (includeSessionPath && typeof req.path === "string" && req.path.startsWith("/session/")) {
       return `${origin}${req.path}`;
     }
@@ -707,26 +545,17 @@ export async function serve({
     return true;
   }
 
-  if (!allowAnyHostname) {
-    app.use((req, res, next) => {
-      const requestHost = { host: req.headers.host, forwardedHost: req.headers["x-forwarded-host"] };
-      if (isAllowedRequestHost(requestHost, allowedHostnames)) {
-        next();
-        return;
-      }
-      logEvent?.(
-        `rejected request with disallowed host host=${req.headers.host ?? ""} x-forwarded-host=${req.headers["x-forwarded-host"] ?? ""} path=${req.path}`,
-      );
-      sendDenied(req, res, {
-        status: 403,
-        error: "forbidden host",
-        title: "Wrong address",
-        message: tailscalePhoneReady
-          ? "This Lavish review server does not accept that host. Open the working URL below on this computer or your phone through Tailscale."
-          : "This Lavish review server does not accept that host. Open the working URL below on this computer. Phone access is unavailable.",
-      });
+  app.use((req, res, next) => {
+    res.setHeader("x-dns-prefetch-control", "off");
+    if (isAllowedRequestHost(req)) return next();
+    logEvent?.(`rejected request with disallowed host host=${req.headers.host ?? ""} path=${req.path}`);
+    sendDenied(req, res, {
+      status: 403,
+      error: "forbidden host",
+      title: "Wrong address",
+      message: "Open the local review URL below on this computer.",
     });
-  }
+  });
 
   // CSRF defense-in-depth on top of the Host allowlist. A foreign page that
   // can reach 127.0.0.1 passes the Host check, but the browser attaches the
@@ -740,7 +569,7 @@ export async function serve({
       next();
       return;
     }
-    if (hasPresentOriginOrReferer(req) && !isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
+    if (hasPresentOriginOrReferer(req) && !isSameOriginRequest(req)) {
       res.status(403).json({ error: "cross-origin request rejected" });
       return;
     }
@@ -774,29 +603,13 @@ export async function serve({
     res.type("html").send(createLandingHtml());
   });
 
-  app.get("/health", async (req, res) => {
-    if (!serverReady) {
-      res.status(503).json({ ok: false, app: "lavish-axi", version });
-      return;
-    }
-    const networkStale = req.query.reconcile_network === "1" ? await reconcileNetwork() : false;
-    const networkWarning = currentNetworkWarning();
+  app.get("/health", (_req, res) => {
     res.json({
       ok: true,
       app: "lavish-axi",
       version,
       state_id: serverStateId,
-      process_id: serverProcessId,
-      state_dir: path.dirname(stateFile),
-      // Where this process is listening and every address it was asked to serve (bound or still
-      // retrying). The CLI uses both to find one daemon per port whatever host it was configured
-      // with, and to tell a same-port daemon at another address apart from this one.
-      hosts: [...boundHosts],
-      // Configured names sit beside the addresses they resolved to, so a CLI that resolves the same
-      // name finds it served whichever form it compares.
-      requested_hosts: [...new Set([...listenHosts, ...requestedListenHosts])],
-      ...(networkStale ? { network_stale: true } : {}),
-      ...(networkWarning ? { network_warning: networkWarning } : {}),
+      hosts: [LOOPBACK_HOST],
       listeners: [...activePolls].map(([key, holder]) => ({
         key,
         label: listenerLabel(holder),
@@ -827,7 +640,7 @@ export async function serve({
       const key = sessionKey(file);
       const reopen = Boolean(req.body.reopen);
       const existing = await store.findByKey(key);
-      const sessionUrl = `${linkOrigin()}/session/${key}`;
+      const sessionUrl = `${origin}/session/${key}`;
       // A user-initiated end (ending or send-and-ending from the browser) means the human
       // deliberately closed the review surface. Silently reopening it on the next
       // `lavish-axi <file>` is the exact behavior this route exists to prevent - require an
@@ -840,7 +653,6 @@ export async function serve({
           file,
           url: sessionUrl,
           status: "user-ended",
-          ...networkWarningField(),
         });
         return;
       }
@@ -857,7 +669,6 @@ export async function serve({
         file,
         url,
         status: "opened",
-        ...networkWarningField(),
       });
     } catch (error) {
       if (isArtifactPathError(error)) {
@@ -939,7 +750,7 @@ export async function serve({
         return;
       }
       const owner = ownerValue || null;
-      if (hasPresentOriginOrReferer(req) && !isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
+      if (hasPresentOriginOrReferer(req) && !isSameOriginRequest(req)) {
         detachRequestClose();
         res.status(403).json({ error: "cross-origin poll takeover rejected" });
         return;
@@ -1151,7 +962,7 @@ export async function serve({
   // only this server's own chrome may queue prompts.
   app.post("/api/:key/prompts", async (req, res, next) => {
     try {
-      if (!isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
+      if (!isSameOriginRequest(req)) {
         res.status(403).json({ error: "cross-origin prompt submission rejected" });
         return;
       }
@@ -1366,96 +1177,11 @@ export async function serve({
       // Although this response downloads in normal chrome usage, an escaped artifact popup can
       // navigate to it directly. Preserve the artifact's opaque-origin boundary if the browser
       // renders the exported HTML instead of saving it.
-      res.setHeader("content-security-policy", ARTIFACT_CONTENT_SECURITY_POLICY);
+      res.setHeader("content-security-policy", artifactPolicy);
       res.setHeader("content-disposition", exportContentDisposition(session.file));
       res.setHeader("x-lavish-export-warning-count", String(unresolved.length));
       res.setHeader("x-lavish-export-notice-count", String(notices.length));
       res.type("html").send(html);
-    } catch (error) {
-      next(error);
-    }
-  });
-
-  // Hosted share: build the local-inlined artifact and publish it to ht-ml.app, a third-party
-  // hosting service not part of Lavish, returning the share URL. Publishing sends the artifact
-  // to ht-ml.app's servers. Remote CDN/font references are left intact for the viewer's browser
-  // to load.
-  // Publishing creates a public third-party page unless a password is supplied, so this is gated
-  // behind a same-origin check - a cross-origin page must not be able to drive a publish via the
-  // loopback server.
-  app.post("/api/:key/share", async (req, res, next) => {
-    try {
-      if (!isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
-        res.status(403).json({ error: "cross-origin share request rejected" });
-        return;
-      }
-      const session = await store.findByKey(req.params.key);
-      if (!session) {
-        res.status(404).json({ error: "session not found" });
-        return;
-      }
-      if (refuseNonHtmlArtifact(session, res)) return;
-      const body = req.body || {};
-      // The password is generated here rather than in the chrome because chrome-client.js is
-      // served raw and cannot import modules: a browser-side generator would be a second copy of
-      // the alphabet and length rules, free to drift from the one the CLI uses.
-      const generatePassword = body.generate_password === true;
-      const password = generatePassword ? generateSharePassword() : optionalBodyString(body.password);
-      const source = await readFile(session.file, "utf8");
-      const root = path.dirname(session.file);
-      const { html, warnings } = await buildSelfContainedHtml(source, {
-        baseDir: root,
-        confineDir: root,
-        resolveAbsolute: resolveDesignAssetPath,
-      });
-      let site;
-      try {
-        site = await publishToHtmlApp(html, { password });
-      } catch (error) {
-        // Same three-way split the CLI makes, from the same shared classifiers, and the stakes
-        // here are higher: the password was minted in this request, so a failure that discards it
-        // can leave the page live behind a secret nobody was ever shown.
-        const message = error instanceof Error ? error.message : String(error);
-        // A 200 the host answered with an unreadable body is not an unknown outcome - the page
-        // landed - so whatever fields did arrive go back rather than being hedged away.
-        const landed = publishedDespiteError(error);
-        if (landed) {
-          res.status(502).json({
-            error: message,
-            outcome: "published-incomplete",
-            public: !password,
-            ...(landed.url ? { url: landed.url } : {}),
-            ...(landed.siteId ? { site_id: landed.siteId } : {}),
-            ...(landed.updateKey ? { update_key: landed.updateKey } : {}),
-            ...(generatePassword ? { password } : {}),
-          });
-          return;
-        }
-        // Only a 4xx proves nothing was published.
-        const rejected = hostRejectedShareWrite(error);
-        res.status(502).json({
-          error: message,
-          outcome: rejected ? "rejected" : "indeterminate",
-          ...(rejected
-            ? {}
-            : {
-                public: !password,
-                // A rejection gates nothing, so it must never carry the password.
-                ...(generatePassword ? { password } : {}),
-              }),
-        });
-        return;
-      }
-      const { unresolved, notices } = splitExportWarnings(warnings);
-      res.json({
-        ...site,
-        // Only a password Lavish minted goes back to the browser; one the user typed is already
-        // theirs, and echoing it would put it in a field they did not ask to have filled.
-        ...(generatePassword ? { password } : {}),
-        ...(warnings.length ? { warnings: exportWarningSummaries(warnings) } : {}),
-        ...(unresolved.length ? { unresolved_local_assets: exportWarningSummaries(unresolved) } : {}),
-        ...(notices.length ? { notices: exportWarningSummaries(notices) } : {}),
-      });
     } catch (error) {
       next(error);
     }
@@ -1488,14 +1214,14 @@ export async function serve({
       const artifactHtml = await readFile(session.file, "utf8").catch(() => "");
       const { faviconTag, title } = extractArtifactHead(artifactHtml);
       // Nothing legitimately frames the review chrome - it is the top-level
-      // page, and shares/exports ship standalone HTML rather than embedding it.
+      // page, and exports ship standalone HTML rather than embedding it.
       // Refusing to be framed denies an attacker page both a window handle to
       // this chrome and a clickjacking surface over Send. Scoped to this route:
       // /artifact/* is framed by this page and /whiteboard-frame is framed by
       // that artifact document, whose sandbox gives it an opaque origin no
       // frame-ancestors expression can name.
       res.setHeader("x-frame-options", "DENY");
-      res.setHeader("content-security-policy", "frame-ancestors 'none'");
+      res.setHeader("content-security-policy", chromePolicy);
       res.type("html").send(
         createChromeHtml(session, {
           layoutGateEnabled: shouldEnableLayoutGate(req.query || {}),
@@ -1520,7 +1246,7 @@ export async function serve({
 
   app.post("/api/:key/chrome-loads/begin", async (req, res, next) => {
     try {
-      if (!isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
+      if (!isSameOriginRequest(req)) {
         res.status(403).json({ error: "cross-origin chrome handoff rejected" });
         return;
       }
@@ -1563,7 +1289,7 @@ export async function serve({
 
   app.get(/^\/artifact\/([^/]+)\/index\.html$/, async (req, res, next) => {
     try {
-      res.setHeader("content-security-policy", ARTIFACT_CONTENT_SECURITY_POLICY);
+      res.setHeader("content-security-policy", artifactPolicy);
       const key = req.params[0];
       const token = String(req.query.artifact_load_token || "");
       const revision = req.query.artifact_revision;
@@ -1601,7 +1327,7 @@ export async function serve({
 
   app.get(/^\/artifact\/([^/]+)\/(.+)$/, async (req, res, next) => {
     try {
-      res.setHeader("content-security-policy", ARTIFACT_CONTENT_SECURITY_POLICY);
+      res.setHeader("content-security-policy", artifactPolicy);
       const key = req.params[0];
       const assetPath = req.params[1];
       const session = await store.findByKey(key);
@@ -1649,11 +1375,11 @@ export async function serve({
 
   app.get("/design/:asset", async (req, res, next) => {
     try {
-      const asset = designAssetUrls[req.params.asset];
-      if (!asset) {
+      if (!Object.hasOwn(designAssetUrls, req.params.asset)) {
         res.status(404).send("Not found");
         return;
       }
+      const asset = designAssetUrls[req.params.asset];
       res.type(asset.type).send(await readDesignAsset(asset));
     } catch (error) {
       next(error);
@@ -1694,6 +1420,7 @@ export async function serve({
   // reports ready.
   app.get("/whiteboard-frame", (req, res) => {
     res.setHeader("cache-control", "no-store");
+    res.setHeader("content-security-policy", whiteboardPolicy);
     // The frame's channel token is minted for one session, so the caller must
     // name it. Both call sites (the chrome overlay and the artifact SDK's
     // inline embed) know their own key; a request without one could only
@@ -1771,7 +1498,7 @@ export async function serve({
   // for `%% lavish-icon` nodes. Read-only: Lavish never writes that directory.
   app.get("/api/whiteboard-libraries", async (req, res, next) => {
     try {
-      if (hasPresentOriginOrReferer(req) && !isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
+      if (hasPresentOriginOrReferer(req) && !isSameOriginRequest(req)) {
         res.status(403).json({ error: "cross-origin whiteboard library request rejected" });
         return;
       }
@@ -1799,7 +1526,7 @@ export async function serve({
 
   app.post("/api/:key/whiteboard-channel", async (req, res, next) => {
     try {
-      if (!isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
+      if (!isSameOriginRequest(req)) {
         res.status(403).json({ error: "cross-origin whiteboard channel request rejected" });
         return;
       }
@@ -1819,12 +1546,12 @@ export async function serve({
   });
 
   // Writing to the local state directory is a state-changing action, so both
-  // whiteboard write routes are same-origin guarded like /share - a hostile
+  // whiteboard write routes are same-origin guarded - a hostile
   // cross-origin page must not be able to fill the state dir through the
   // loopback server.
   app.put("/api/:key/whiteboard/:index", async (req, res, next) => {
     try {
-      if (!isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
+      if (!isSameOriginRequest(req)) {
         res.status(403).json({ error: "cross-origin whiteboard write rejected" });
         return;
       }
@@ -1851,7 +1578,7 @@ export async function serve({
   // target. Files stay on this machine; the prompt carries only the paths.
   app.post("/api/:key/whiteboard/:index/feedback-files", async (req, res, next) => {
     try {
-      if (!isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
+      if (!isSameOriginRequest(req)) {
         res.status(403).json({ error: "cross-origin whiteboard write rejected" });
         return;
       }
@@ -1880,7 +1607,7 @@ export async function serve({
   // like the whiteboard writes - a hostile cross-origin page must not drive them.
   app.post("/api/:key/attachments", async (req, res, next) => {
     try {
-      if (!isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
+      if (!isSameOriginRequest(req)) {
         res.status(403).json({ error: "cross-origin attachment upload rejected" });
         return;
       }
@@ -1942,7 +1669,7 @@ export async function serve({
 
   app.delete("/api/:key/attachments/:id", async (req, res, next) => {
     try {
-      if (!isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
+      if (!isSameOriginRequest(req)) {
         res.status(403).json({ error: "cross-origin attachment delete rejected" });
         return;
       }
@@ -1983,7 +1710,7 @@ export async function serve({
   function handleEventUpgrade(req, socket, head) {
     let pathname;
     try {
-      pathname = new URL(String(req.url || ""), "http://lavish.local").pathname;
+      pathname = new URL(String(req.url || ""), origin).pathname;
     } catch {
       rejectEventUpgrade(socket, 400, "Bad Request");
       return;
@@ -1994,15 +1721,9 @@ export async function serve({
       return;
     }
 
-    const hostAllowed = allowAnyHostname
-      ? parseHostAuthority(req.headers.host) !== null
-      : isAllowedRequestHost(
-          { host: req.headers.host, forwardedHost: req.headers["x-forwarded-host"] },
-          allowedHostnames,
-        );
     // WebSocket reads are not protected by CORS. Require the chrome page's exact Origin as well
     // as the normal Host allowlist so a foreign site cannot read a known session's live events.
-    if (!hostAllowed || !req.headers.origin || !isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
+    if (!isAllowedRequestHost(req) || !req.headers.origin || !isSameOriginRequest(req)) {
       rejectEventUpgrade(socket, 403, "Forbidden");
       return;
     }
@@ -2066,194 +1787,55 @@ export async function serve({
     });
   }
 
-  const httpServers = [];
-  const boundHosts = [];
-  let boundPort = port;
-  let lastBindError = null;
-
-  // One listen attempt. A listener that finishes binding after shutdown began is closed at once,
-  // or it would keep the process alive with nothing left to serve.
-  // A configured name is resolved here, through the same lookup and all-interfaces refusal as at
-  // startup, so one that only resolves later is served at its address and reported by it. A name
-  // that resolves to an address already bound is served by that listener.
-  async function listenOnce(listenHost) {
-    const address = isIP(listenHost) ? listenHost : (await resolveConcreteListenHosts([listenHost], lookupOptions))[0];
-    if (address !== listenHost) {
-      if (!listenHosts.includes(address)) listenHosts.push(address);
-      if (boundHosts.includes(address)) {
-        boundHosts.push(listenHost);
-        return;
+  const httpServer = createServer(app);
+  httpServer.on("upgrade", handleEventUpgrade);
+  for (let attempt = 0; ; attempt += 1) {
+    httpServer.listen({ port, host: LOOPBACK_HOST });
+    try {
+      await once(httpServer, "listening");
+      break;
+    } catch (error) {
+      if (error?.code !== "EADDRINUSE") throw error;
+      if (attempt >= BIND_RETRY_DELAYS_MS.length) {
+        throw new Error(`Loopback ${LOOPBACK_HOST}:${port} is already in use`, { cause: error });
       }
-    }
-    const httpServer = await listenHttp(app, boundPort, address, (error) => {
-      writeLog(`[lavish] HTTP server error: ${error instanceof Error ? error.message : String(error)}`);
-    });
-    if (shuttingDown) {
-      httpServer.close();
-      throw new Error("Lavish server is shutting down");
-    }
-    httpServer.on("upgrade", handleEventUpgrade);
-    if (boundPort === 0) boundPort = httpServer.address().port;
-    if (!publicPort) publicPort = boundPort;
-    httpServers.push(httpServer);
-    boundHosts.push(listenHost);
-    if (address !== listenHost) boundHosts.push(address);
-  }
-
-  // Bind one address, retrying a transient failure. Whether anything else has bound yet is
-  // deliberately NOT consulted here: that check used to run before the retry, which made both the
-  // retry and the loopback fallback unreachable whenever the first (or only) host failed - exactly
-  // the single pinned-host case, where the process then exited with no listener at all.
-  async function bindListener(listenHost) {
-    let retryIndex = 0;
-    while (true) {
-      try {
-        await listenOnce(listenHost);
-        return null;
-      } catch (error) {
-        if (!shuttingDown && retryIndex < BIND_RETRY_DELAYS_MS.length) {
-          await new Promise((resolve) => setTimeout(resolve, BIND_RETRY_DELAYS_MS[retryIndex]));
-          retryIndex += 1;
-          continue;
-        }
-        return error instanceof Error ? error : new Error(String(error));
-      }
+      await new Promise((resolve) => setTimeout(resolve, BIND_RETRY_DELAYS_MS[attempt]));
     }
   }
+  httpServer.on("error", (error) => writeLog(`[lavish] HTTP server error: ${error.message}`));
+  const address = httpServer.address();
+  if (!address || typeof address === "string" || address.address !== LOOPBACK_HOST) {
+    httpServer.close();
+    throw new Error("Expected a loopback listener");
+  }
+  const authority = address.port === 80 ? LOOPBACK_HOST : `${LOOPBACK_HOST}:${address.port}`;
+  const origin = `http://${authority}`;
 
-  // Session URLs, the Host allowlist, and phone readiness all follow what is actually bound, so
-  // they are recomputed whenever a listener comes up rather than frozen at startup.
-  function applyNetworkState() {
-    tailscalePhoneReady = Boolean(tailscale?.ipv4 && boundHosts.includes(tailscale.ipv4));
-    if (linkHostName != null) {
-      resolvedLinkHost = linkHostName;
-    } else if (tailscalePhoneReady) {
-      resolvedLinkHost = resolveLinkHost({ env, tailscale, fallbackHost: host });
-    } else if (boundHosts.includes(listenHosts[0])) {
-      resolvedLinkHost = resolveLinkHost({ env, tailscale: null, fallbackHost: host });
-    } else {
-      // Session URLs must name somewhere that is actually listening, so while the requested host
-      // is unbound the link host moves to loopback unless the operator named one explicitly.
-      resolvedLinkHost = resolveLinkHost({ env, tailscale: null, fallbackHost: LOOPBACK_HOST });
-    }
-    const servesHost = (candidate) => candidate !== tailscale?.ipv4 || tailscalePhoneReady;
-    const nextAllowedHostnames = buildAllowedHostnames({
-      host: requestedListenHosts[0],
-      hosts: [...requestedListenHosts.filter(servesHost), ...listenHosts.filter(servesHost), ...boundHosts],
-      linkHost: resolvedLinkHost,
-      allowedHosts: extraHosts,
-    });
-    allowedHostnames.clear();
-    for (const allowedHostname of nextAllowedHostnames) allowedHostnames.add(allowedHostname);
-  }
-
-  // A later attempt for every requested address still unbound. Shared by the background schedule
-  // and by /health?reconcile_network=1, so a CLI invocation right after the address frees up binds
-  // it immediately instead of waiting for the next tick.
-  let bindRecoveryInFlight = null;
-  async function retryPendingBinds() {
-    if (pendingBinds.size === 0 || shuttingDown) return;
-    if (!bindRecoveryInFlight) {
-      bindRecoveryInFlight = (async () => {
-        let bound = false;
-        for (const listenHost of [...pendingBinds.keys()]) {
-          if (shuttingDown) return;
-          try {
-            await listenOnce(listenHost);
-            pendingBinds.delete(listenHost);
-            bound = true;
-            writeLog(`[lavish] now listening on ${hostForUrl(listenHost)}:${boundPort} after an earlier bind failure.`);
-          } catch (error) {
-            if (!shuttingDown) pendingBinds.set(listenHost, error instanceof Error ? error : new Error(String(error)));
-          }
-        }
-        if (bound) applyNetworkState();
-      })().finally(() => {
-        bindRecoveryInFlight = null;
-      });
-    }
-    await bindRecoveryInFlight;
-  }
-
-  let bindRecoveryAttempt = 0;
-  function scheduleBindRecovery() {
-    if (shuttingDown || pendingBinds.size === 0 || bindRecoveryTimer || !bindRecoveryDelaysMs.length) return;
-    const delay = bindRecoveryDelaysMs[Math.min(bindRecoveryAttempt, bindRecoveryDelaysMs.length - 1)];
-    bindRecoveryAttempt += 1;
-    bindRecoveryTimer = setTimeout(() => {
-      bindRecoveryTimer = null;
-      retryPendingBinds()
-        .catch(() => {})
-        .finally(() => scheduleBindRecovery());
-    }, delay);
-    bindRecoveryTimer.unref?.();
-  }
-
-  // Loopback is bound first because it is this port's control address: every CLI probes it
-  // whatever its own LAVISH_AXI_HOST says. Whoever holds it owns the port, so a second Lavish
-  // server started concurrently (two agents with different host settings) loses here and exits
-  // instead of taking the remaining addresses and splitting one port across two daemons that share
-  // one state file.
-  const bindOrder = listenHosts.includes(LOOPBACK_HOST)
-    ? [LOOPBACK_HOST, ...listenHosts.filter((listenHost) => listenHost !== LOOPBACK_HOST)]
-    : listenHosts;
-  for (const listenHost of bindOrder) {
-    const error = await bindListener(listenHost);
-    if (!error) continue;
-    lastBindError = error;
-    if (listenHost === LOOPBACK_HOST && isAddressInUseBindError(error)) {
-      const owner = await probeLavishHealth(LOOPBACK_HOST, boundPort);
-      throw new Error(
-        owner
-          ? `Another Lavish server (version ${owner.version || "unknown"}) already owns port ${boundPort} on ${LOOPBACK_HOST}; not starting a second one.`
-          : `Loopback ${LOOPBACK_HOST}:${boundPort} is already in use; not starting a Lavish server on another address.`,
-        { cause: error },
-      );
-    }
-    pendingBinds.set(listenHost, error);
-  }
-
-  // Loopback floor. A server that cannot reach its requested address is still far more useful on
-  // loopback than absent: the local agent CLI keeps working, and the next invocation finds THIS
-  // server instead of spawning a duplicate beside it. Only reached when nothing else bound and
-  // loopback was not requested, so a healthy multi-listener startup is untouched.
-  if (httpServers.length === 0 && !listenHosts.includes(LOOPBACK_HOST)) {
-    const error = await bindListener(LOOPBACK_HOST);
-    if (error) lastBindError = error;
-  }
-  if (httpServers.length === 0) {
-    throw new Error(
-      `Lavish server failed to bind any address${lastBindError ? `: ${lastBindError.message}` : ""}`,
-      lastBindError ? { cause: lastBindError } : undefined,
-    );
-  }
-  // The CLI control channel only probes the primary requested host and loopback. A process that
-  // bound neither is alive and unreachable, so close every listener already taken in this call.
-  if (!boundHosts.includes(LOOPBACK_HOST) && !boundHosts.includes(listenHosts[0])) {
-    const error = new Error(
-      `Lavish server failed to bind a control-channel address${lastBindError ? `: ${lastBindError.message}` : ""}`,
-      lastBindError ? { cause: lastBindError } : undefined,
-    );
-    await Promise.all(
-      httpServers.splice(0).map(
-        (httpServer) =>
-          new Promise((resolve) => {
-            httpServer.close(() => resolve(undefined));
-          }),
-      ),
-    );
-    boundHosts.length = 0;
-    throw error;
-  }
-  applyNetworkState();
-  publicPort = httpServers[0].address().port;
-  // Always logged, not only under --verbose: an address that silently stopped serving is what left
-  // tailnet review links dead for most of an hour with nothing but a debug line to show for it.
-  for (const [listenHost, error] of pendingBinds) {
-    writeLog(`[lavish] WARNING: ${describeBindFailure(listenHost, error)}`);
-  }
-  serverReady = true;
-  scheduleBindRecovery();
+  // Sandboxed frames have opaque origins. Name this listener explicitly so the SDK,
+  // design scripts, nested whiteboards, and their fonts still load without a CDN.
+  const sources = `${origin} data: blob:`;
+  const framePolicy = [
+    `default-src ${sources}`,
+    `script-src ${sources} 'unsafe-inline' 'wasm-unsafe-eval'`,
+    `style-src ${sources} 'unsafe-inline'`,
+    `connect-src ${sources}`,
+    `base-uri ${origin}`,
+    `form-action ${origin}`,
+    "object-src 'none'",
+  ].join("; ");
+  const artifactPolicy = `${ARTIFACT_SANDBOX}; ${framePolicy}`;
+  const whiteboardPolicy = `sandbox allow-scripts allow-popups; ${framePolicy}`;
+  const chromePolicy = [
+    "frame-ancestors 'none'",
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    `connect-src 'self' ws://${authority} data: blob:`,
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join("; ");
 
   // `cause` is log-only and never reaches a chrome: `reason` is the user-facing SHUTDOWN_REASONS
   // value, and widening it here would let an internal cause render as a banner line that claims
@@ -2269,10 +1851,6 @@ export async function serve({
     if (attachmentSweepTimer) {
       clearInterval(attachmentSweepTimer);
       attachmentSweepTimer = null;
-    }
-    if (bindRecoveryTimer) {
-      clearTimeout(bindRecoveryTimer);
-      bindRecoveryTimer = null;
     }
     // Only the chrome whose artifact is being reopened is reloaded: the replacement server
     // adopts that session via state.json once it binds, and the caller named it. Every other
@@ -2300,18 +1878,9 @@ export async function serve({
       w.close().catch(() => {});
     }
     watchers.clear();
-    let remaining = httpServers.length;
-    const closed = () => {
-      remaining -= 1;
-      if (remaining === 0) shutdownResolve();
-    };
-    for (const httpServer of httpServers) {
-      httpServer.close(closed);
-      // Force-close keep-alive sockets so legacy SSE / long-polls don't keep us alive.
-      if (typeof httpServer.closeAllConnections === "function") {
-        httpServer.closeAllConnections();
-      }
-    }
+    httpServer.close(() => shutdownResolve());
+    // Don't let keep-alive sockets or outstanding long polls hold up a local restart.
+    httpServer.closeAllConnections();
   }
 
   // Idle self-shutdown: the timer only runs while nothing is connected. Any live event chrome or
@@ -2406,91 +1975,15 @@ export async function serve({
   refreshIdleTimer();
 
   return {
-    port: publicPort,
-    hosts: boundHosts,
-    addresses: httpServers.map((server) => server.address()),
+    port: address.port,
+    hosts: [LOOPBACK_HOST],
+    addresses: [address],
     close: async () => {
       shutdown("", "", "close() called");
       await done;
     },
     done,
   };
-}
-
-function listenHttp(app, port, host, onRuntimeError) {
-  return new Promise((resolve, reject) => {
-    const server = createServer(app);
-    let listening = false;
-    const onError = (error) => {
-      if (!listening) {
-        server.off("listening", onListening);
-        reject(error);
-        return;
-      }
-      onRuntimeError?.(error);
-    };
-    const onListening = () => {
-      listening = true;
-      const address = server.address();
-      if (address && typeof address === "object" && isWildcardHost(address.address)) {
-        server.close(() => reject(new Error(`Refusing all-interfaces listener at ${address.address}`)));
-        return;
-      }
-      resolve(server);
-    };
-    // Keep this listener after startup: removing it when `listening` fires turns any later server
-    // error into an unhandled EventEmitter error that terminates the detached process silently.
-    server.on("error", onError);
-    server.once("listening", onListening);
-    // `host` has already been sanitized by resolveListenHosts. Keeping this helper
-    // concrete is an important defense: Tailscale reachability must never turn into
-    // an all-interfaces wildcard listener.
-    server.listen({ port, host });
-  });
-}
-
-function tailscaleNetworkKey(tailscale) {
-  if (!tailscale) return "down";
-  if (tailscale.warning) return "incomplete";
-  if (!tailscale.ipv4 || !tailscale.magicDnsName) return "incomplete";
-  return `up\n${tailscale.ipv4}\n${tailscale.magicDnsName}`;
-}
-
-function isAddressInUseBindError(error) {
-  return error instanceof Error && "code" in error && error.code === "EADDRINUSE";
-}
-
-// Whether a Lavish server answers /health at this address. Bounded, because a foreign process
-// that accepts the connection and never answers must not stall startup, and the socket is
-// destroyed on every exit path: a lingering probe connection keeps a failed server process alive
-// and holds the other process's close() open.
-function probeLavishHealth(host, port) {
-  return new Promise((resolve) => {
-    const request = httpGet({ host, port, path: "/health", agent: false }, (response) => {
-      let body = "";
-      response.setEncoding("utf8");
-      response.on("data", (chunk) => {
-        body += chunk;
-        if (body.length > 64 * 1024) request.destroy();
-      });
-      response.on("end", () => {
-        request.destroy();
-        try {
-          const parsed = JSON.parse(body);
-          resolve(parsed && typeof parsed === "object" && parsed.app === "lavish-axi" ? parsed : null);
-        } catch {
-          resolve(null);
-        }
-      });
-      response.on("error", () => resolve(null));
-    });
-    request.setTimeout(LOOPBACK_OWNER_PROBE_TIMEOUT_MS, () => {
-      request.destroy();
-      resolve(null);
-    });
-    request.on("error", () => resolve(null));
-    request.on("close", () => resolve(null));
-  });
 }
 
 function wantsHtml(req) {
@@ -2523,9 +2016,8 @@ async function readDesignAsset(asset) {
 // of pointing back at this server's `/design` route.
 export function resolveDesignAssetPath(refPath) {
   const match = /^\/design\/([^/?#]+)(?:[?#].*)?$/.exec(refPath);
-  if (!match) return null;
+  if (!match || !Object.hasOwn(designAssetUrls, match[1])) return null;
   const asset = designAssetUrls[match[1]];
-  if (!asset) return null;
   const packaged = fileURLToPath(asset.packaged);
   if (existsSync(packaged)) return packaged;
   const source = fileURLToPath(asset.source);
@@ -2553,136 +2045,8 @@ function encodeRfc5987Value(value) {
   );
 }
 
-// The set of Host header hostnames this server answers to: loopback names plus
-// every concrete listener and the resolved link host. Wildcard bind values and the
-// explicit "*" opt-out never become hostnames. Lowercased for case-insensitive
-// comparison against the incoming Host.
-export function buildAllowedHostnames({ host, hosts = [], linkHost: linkHostName, allowedHosts = [] }) {
-  return new Set(
-    [LOOPBACK_HOST, IPV6_LOOPBACK_HOST, "localhost", host, ...hosts, linkHostName, ...allowedHosts]
-      .map((value) =>
-        String(value || "")
-          .trim()
-          .toLowerCase(),
-      )
-      .filter((value) => value && value !== "*" && !isWildcardHost(value)),
-  );
-}
-
-// A lone "*" in LAVISH_AXI_ALLOWED_HOSTS is an explicit opt-out of the Host
-// allowlist, for operators who front the server with their own auth/proxy.
-export function allowsAllHosts(allowedHosts = []) {
-  return allowedHosts.some((value) => String(value).trim() === "*");
-}
-
-function parseHostAuthority(value) {
-  const raw = String(value).trim();
-  if (!raw || /[@/\\?#\s]/.test(raw)) return null;
-
-  let hostname;
-  let port;
-  let bracketed = false;
-  if (raw.startsWith("[")) {
-    const match = /^\[([0-9A-Fa-f:.]+)\](?::(\d+))?$/.exec(raw);
-    if (!match || isIP(match[1]) !== 6) return null;
-    [, hostname, port = ""] = match;
-    bracketed = true;
-  } else {
-    const match = /^([A-Za-z0-9._-]+)(?::(\d+))?$/.exec(raw);
-    if (!match) return null;
-    [, hostname, port = ""] = match;
-  }
-  if (port && Number(port) > 65535) return null;
-
-  hostname = hostname.toLowerCase();
-  const authority = `${bracketed ? `[${hostname}]` : hostname}${port ? `:${port}` : ""}`;
-  try {
-    const parsed = new URL(`http://${authority}`);
-    if (!parsed.origin || parsed.origin === "null") return null;
-  } catch {
-    return null;
-  }
-  return { hostname, port, authority };
-}
-
-// Extract the hostname (without port) from a Host header value, honoring
-// bracketed IPv6 literals ("[::1]:4387"). Returns null for a malformed authority.
-export function hostnameFromHostHeader(value) {
-  return parseHostAuthority(value)?.hostname ?? null;
-}
-
-// DNS-rebinding defense: a loopback-bound server answers only to its own known
-// hostnames. A rebound browser carries the attacker's domain in Host and is
-// rejected. Host is mandatory in HTTP/1.1 and every browser sends it, so a
-// missing or blank value is never a legitimate client - reject it rather than
-// fail open.
-export function isAllowedHostHeader(hostHeader, allowedHostnames) {
-  if (hostHeader === undefined || hostHeader === null) return false;
-  const authority = parseHostAuthority(hostHeader);
-  return authority !== null && allowedHostnames.has(authority.hostname);
-}
-
-// Validate a request's effective host for DNS-rebinding protection. The Host
-// header is required and must be allowlisted. When an X-Forwarded-Host is present
-// - a reverse proxy in front of the loopback server - its outermost (last) value
-// must ALSO be allowlisted, so a proxy works once its public hostname is added to
-// LAVISH_AXI_ALLOWED_HOSTS. This is an AND check: a client-spoofed forwarded host
-// can only narrow access (Host is still checked), never widen it into a bypass. A
-// blank forwarded host is treated as absent, matching how proxies omit it.
-/**
- * @param {{ host?: string|undefined|null, forwardedHost?: string|undefined|null }} headers
- * @param {Set<string>} allowedHostnames
- */
-export function isAllowedRequestHost({ host, forwardedHost }, allowedHostnames) {
-  if (!isAllowedHostHeader(host, allowedHostnames)) return false;
-  const forwarded = forwardedHost === undefined || forwardedHost === null ? "" : String(forwardedHost).trim();
-  if (forwarded === "") return true;
-  return isAllowedHostHeader(forwarded.split(",").pop(), allowedHostnames);
-}
-
 function hasPresentOriginOrReferer(req) {
-  return Boolean(req.get("origin") || req.get("referer"));
-}
-
-// Guard state-changing, outward-facing routes (publishing to a third-party host) against CSRF: a
-// browser attaches an Origin/Referer that must match this server's own origin. The global
-// mutating-route middleware reuses this helper so forwarded Host/Proto stay in lockstep; that
-// middleware is lenient (absent headers pass) while per-route callers still reject header-less
-// requests.
-function isSameOriginRequest(req, allowedHostnames, allowAnyHostname = false) {
-  const host = parseHostAuthority(req.headers.host);
-  if (!host) return false;
-
-  let protocol = req.protocol || "http";
-  let authority = host;
-  const forwardedHost = String(req.headers["x-forwarded-host"] || "")
-    .split(",")
-    .pop()
-    .trim();
-  if (forwardedHost) {
-    const forwardedAuthority = parseHostAuthority(forwardedHost);
-    if (
-      !forwardedAuthority ||
-      (!allowAnyHostname &&
-        (!allowedHostnames.has(host.hostname) || !allowedHostnames.has(forwardedAuthority.hostname)))
-    )
-      return false;
-    protocol = String(req.headers["x-forwarded-proto"] || protocol)
-      .split(",")
-      .pop()
-      .trim()
-      .toLowerCase();
-    if (protocol !== "http" && protocol !== "https") return false;
-    authority = forwardedAuthority;
-  }
-  const expectedOrigin = normalizeOrigin(`${protocol}://${authority.authority}`);
-  if (!expectedOrigin) return false;
-  const origin = req.headers.origin;
-  if (origin) {
-    return normalizeOrigin(origin) === expectedOrigin;
-  }
-  const referer = req.headers.referer;
-  return Boolean(referer) && normalizeOrigin(referer) === expectedOrigin;
+  return req.headers.origin !== undefined || req.headers.referer !== undefined;
 }
 
 function normalizeOrigin(value) {
@@ -2691,11 +2055,6 @@ function normalizeOrigin(value) {
   } catch {
     return "";
   }
-}
-
-function optionalBodyString(value) {
-  const trimmed = String(value ?? "").trim();
-  return trimmed || undefined;
 }
 
 // Confines an asset request lexically first, then - like export-bundle.js's guardedRead -
@@ -2891,10 +2250,6 @@ const chromeIcons = {
     '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
     15,
   ),
-  globe: chromeIcon(
-    '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14.5 14.5 0 0 1 0 18a14.5 14.5 0 0 1 0-18z"/>',
-    15,
-  ),
   exit: chromeIcon(
     '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
     15,
@@ -2987,17 +2342,15 @@ function readTagAttr(tag, name) {
 // Pull a tab favicon + title out of the artifact's own <head>. Lavish renders the
 // artifact in a sandboxed iframe, so the artifact's own <link rel="icon"> and
 // <title> never reach the browser tab; surfacing them here makes a wall of Lavish
-// tabs identifiable. Falls back to the Lavish default favicon. Only data: and
-// absolute (http/https/protocol-relative) icon hrefs are adopted verbatim;
-// artifact-relative hrefs would not resolve against the chrome page, so they fall
-// back to the default.
+// tabs identifiable. Adopt only inline icons so opening a session cannot
+// trigger requests to an external icon host.
 export function extractArtifactHead(html) {
   const head = String(html || "").slice(0, 10000);
   let faviconTag = LAVISH_DEFAULT_FAVICON;
   const linkTags = head.match(/<link\b(?:"[^"]*"|'[^']*'|[^"'>])*>/gi) || [];
   const iconTag = linkTags.find((tag) => /(^|\s)icon(\s|$)/i.test(readTagAttr(tag, "rel")));
   const iconHref = iconTag ? readTagAttr(iconTag, "href") : "";
-  if (iconHref && /^(data:|https?:|\/\/)/i.test(iconHref)) {
+  if (iconHref && /^data:/i.test(iconHref)) {
     const safeHref = iconHref.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
     faviconTag = `<link rel="icon" href="${safeHref}">`;
   }
@@ -3124,9 +2477,8 @@ ${faviconTag}
 <link rel="stylesheet" href="/chrome.css">
 </head>
 <body class="${bodyClass}">
-<div class="bar"><div class="brand"><span class="brand-mark">Lavish</span><span class="brand-support">Editor</span></div><div class="spacer" aria-hidden="true"></div><div class="warnings-wrap" id="warningsWrap" hidden><button class="warnings-button" id="warningsButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="warningsDrawer">${chromeIcons.warning}<span class="warnings-count" id="warningsCount">0</span></button><div class="menu warnings-drawer" id="warningsDrawer" role="dialog" aria-labelledby="warningsTitle" aria-describedby="warningsSummary" hidden><div class="warnings-head"><h2 class="warnings-title" id="warningsTitle">Layout issues</h2><p class="warnings-summary" id="warningsSummary"></p></div><div class="warnings-toolbar"><label class="warnings-selectall"><input type="checkbox" id="warningsSelectAll"><span>Select all</span></label><span class="warnings-selected" id="warningsSelected" role="status" aria-live="polite"></span></div><div class="warnings-list" id="warningsList"></div><div class="warnings-foot"><p class="warnings-note">Queueing sends a repair request with your next feedback. An issue is marked resolved only after a newer artifact load and a complete check at the same viewport no longer finds it.</p><button class="button" id="warningsQueueButton" type="button" disabled>Queue selected fixes</button></div></div></div><div class="revisions-wrap" id="revisionsWrap" hidden><button class="revisions-button" id="revisionsButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="revisionsDrawer"><span class="revisions-button-text">Revisions</span><span class="revisions-count" id="revisionsCount">0</span></button><div class="menu revisions-drawer" id="revisionsDrawer" role="dialog" aria-labelledby="revisionsTitle" aria-describedby="revisionsSummary" hidden><div class="revisions-head"><h2 class="revisions-title" id="revisionsTitle">Revisions</h2><p class="revisions-summary" id="revisionsSummary"></p></div><div class="revisions-list" id="revisionsList"></div><div class="revisions-foot"><p class="revisions-note">The agent declares these in the artifact itself. Reveal flashes the next block it marked for that revision; nothing about the page is restyled, so the saved file still looks the way it does here.</p></div></div></div><button class="annotate-switch" id="annotation" type="button" aria-pressed="true" title="${escapeHtml(modeToggleHint)}"><span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span><span>Annotate</span></button><button class="sidebar-toggle" id="sidebarToggle" type="button" aria-controls="panel" aria-expanded="true" aria-label="Hide conversation" title="Hide conversation">${chromeIcons.sidebar}<span class="sidebar-toggle-count" id="sidebarToggleCount" aria-hidden="true" hidden></span></button><div class="more-wrap" id="moreWrap"><button class="more-button" id="moreButton" type="button" title="More" aria-haspopup="menu" aria-expanded="false">${chromeIcons.more}</button><div class="menu more-menu" id="moreMenu" hidden><div class="menu-head"><div class="menu-label">Editing</div><button class="menu-file" id="copyPath" type="button" title="Copy path · ${escapeHtml(session.file)}">${chromeIcons.file}<span class="menu-file-text"><span class="path-head">${escapeHtml(pathHead)}</span><span class="path-tail">${escapeHtml(pathTail)}</span></span><span class="copy-hint" id="copyHint"><span class="icon-copy">${chromeIcons.copy}</span><span class="icon-check">${chromeIcons.check}</span><span id="copyHintText">Copy</span></span></button></div><div class="menu-rule"></div><button class="menu-item" id="reloadArtifact" type="button">${chromeIcons.refresh}<span>Reload artifact</span></button><button class="menu-item" id="copySnapshot" type="button">${chromeIcons.camera}<span>Copy DOM snapshot</span></button><button class="menu-item" id="exportArtifact" type="button">${chromeIcons.download}<span>Export standalone HTML</span></button><button class="menu-item" id="shareArtifact" type="button">${chromeIcons.globe}<span>Publish link</span></button><div class="menu-rule"></div><button class="menu-item danger" id="end" type="button">${chromeIcons.exit}<span>End session</span></button></div></div></div>
+<div class="bar"><div class="brand"><span class="brand-mark">Lavish</span><span class="brand-support">Editor</span></div><div class="spacer" aria-hidden="true"></div><div class="warnings-wrap" id="warningsWrap" hidden><button class="warnings-button" id="warningsButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="warningsDrawer">${chromeIcons.warning}<span class="warnings-count" id="warningsCount">0</span></button><div class="menu warnings-drawer" id="warningsDrawer" role="dialog" aria-labelledby="warningsTitle" aria-describedby="warningsSummary" hidden><div class="warnings-head"><h2 class="warnings-title" id="warningsTitle">Layout issues</h2><p class="warnings-summary" id="warningsSummary"></p></div><div class="warnings-toolbar"><label class="warnings-selectall"><input type="checkbox" id="warningsSelectAll"><span>Select all</span></label><span class="warnings-selected" id="warningsSelected" role="status" aria-live="polite"></span></div><div class="warnings-list" id="warningsList"></div><div class="warnings-foot"><p class="warnings-note">Queueing sends a repair request with your next feedback. An issue is marked resolved only after a newer artifact load and a complete check at the same viewport no longer finds it.</p><button class="button" id="warningsQueueButton" type="button" disabled>Queue selected fixes</button></div></div></div><div class="revisions-wrap" id="revisionsWrap" hidden><button class="revisions-button" id="revisionsButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="revisionsDrawer"><span class="revisions-button-text">Revisions</span><span class="revisions-count" id="revisionsCount">0</span></button><div class="menu revisions-drawer" id="revisionsDrawer" role="dialog" aria-labelledby="revisionsTitle" aria-describedby="revisionsSummary" hidden><div class="revisions-head"><h2 class="revisions-title" id="revisionsTitle">Revisions</h2><p class="revisions-summary" id="revisionsSummary"></p></div><div class="revisions-list" id="revisionsList"></div><div class="revisions-foot"><p class="revisions-note">The agent declares these in the artifact itself. Reveal flashes the next block it marked for that revision; nothing about the page is restyled, so the saved file still looks the way it does here.</p></div></div></div><button class="annotate-switch" id="annotation" type="button" aria-pressed="true" title="${escapeHtml(modeToggleHint)}"><span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span><span>Annotate</span></button><button class="sidebar-toggle" id="sidebarToggle" type="button" aria-controls="panel" aria-expanded="true" aria-label="Hide conversation" title="Hide conversation">${chromeIcons.sidebar}<span class="sidebar-toggle-count" id="sidebarToggleCount" aria-hidden="true" hidden></span></button><div class="more-wrap" id="moreWrap"><button class="more-button" id="moreButton" type="button" title="More" aria-haspopup="menu" aria-expanded="false">${chromeIcons.more}</button><div class="menu more-menu" id="moreMenu" hidden><div class="menu-head"><div class="menu-label">Editing</div><button class="menu-file" id="copyPath" type="button" title="Copy path · ${escapeHtml(session.file)}">${chromeIcons.file}<span class="menu-file-text"><span class="path-head">${escapeHtml(pathHead)}</span><span class="path-tail">${escapeHtml(pathTail)}</span></span><span class="copy-hint" id="copyHint"><span class="icon-copy">${chromeIcons.copy}</span><span class="icon-check">${chromeIcons.check}</span><span id="copyHintText">Copy</span></span></button></div><div class="menu-rule"></div><button class="menu-item" id="reloadArtifact" type="button">${chromeIcons.refresh}<span>Reload artifact</span></button><button class="menu-item" id="copySnapshot" type="button">${chromeIcons.camera}<span>Copy DOM snapshot</span></button><button class="menu-item" id="exportArtifact" type="button">${chromeIcons.download}<span>Export standalone HTML</span></button><div class="menu-rule"></div><button class="menu-item danger" id="end" type="button">${chromeIcons.exit}<span>End session</span></button></div></div></div>
 <div class="layout"><div class="frame"><iframe id="artifact" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads" data-artifact-src="/artifact/${session.key}/index.html"></iframe></div><div class="panel-scrim" id="panelScrim"></div><aside class="panel" id="panel"><div class="panel-head" id="panelHead"><span class="panel-handle" aria-hidden="true"></span><div class="panel-head-row"><h2>Conversation</h2><span class="panel-summary" id="panelSummary" role="status" aria-live="polite"></span><button class="panel-toggle" id="panelToggle" type="button" aria-expanded="false" aria-controls="panel" aria-label="Show conversation">${chromeIcons.chevronUp}</button></div></div><div class="panel-scroll" id="panelScroll"><div class="chat" id="chatLog"></div><div class="chat chat-queued" id="queuedLog"></div></div><div class="composer" id="chatComposer"><div class="presence-banner handoff-banner" id="handoffBanner" hidden><span>This review is open in another Lavish tab. Unsent answers stay in the tab or window where you entered them; taking over in another window does not bring them along.</span><button class="handoff-takeover" id="handoffTakeover" type="button">Take over here</button></div><div class="presence-banner handoff-banner" id="outdatedBanner" hidden><span id="outdatedText">The Lavish server this page was connected to is no longer running. Reloading will work once it is running again.</span><span class="outdated-actions"><button class="handoff-takeover" id="outdatedReload" type="button">Check and reload</button><button class="handoff-takeover" id="outdatedDismiss" type="button">Dismiss</button></span></div><div class="presence-banner" id="presenceBanner" hidden>Your agent is not listening. If this persists, ask your agent to poll for updates from Lavish.</div><textarea id="chatInput" placeholder="Write a message for the agent..."></textarea><div class="chat-attachments" id="chatAttachments"></div><div class="chat-attachment-toolbar"><button class="chat-attach" id="chatAttach" type="button">Attach images</button><input id="chatAttachInput" type="file" accept="${escapeHtml(acceptedMime.join(","))}" multiple hidden><span class="chat-attachment-notice" id="chatAttachmentNotice" role="status"></span></div><div class="send-hint" id="sendHint" hidden>Nothing queued in this tab. Unsent answers stay in the tab or window where you entered them; taking over in another window does not bring them along.</div><div class="actions" id="sendActions"><button class="button button-danger" id="sendAndEnd" type="button">${chromeIcons.exit}<span>Send &amp; End</span></button><button class="button" id="send">Send to Agent</button></div></div></aside></div>
-<div class="share-overlay" id="shareDialog" role="dialog" aria-modal="true" aria-labelledby="shareTitleText" hidden><form class="share-card" id="shareForm"><div class="share-head"><div><div class="share-kicker">Publish to <a class="share-link" href="https://ht-ml.app" target="_blank" rel="noopener noreferrer">ht-ml.app</a></div><h2 id="shareTitleText">Publish artifact</h2></div><button class="share-close" id="shareClose" type="button" aria-label="Close publish dialog"><svg width="14" height="14" viewBox="0 0 10 10" fill="none" aria-hidden="true" focusable="false"><path d="M1 1L9 9M9 1L1 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button></div><p class="share-note">ht-ml.app is a separate, third-party hosting service, not part of Lavish. Publishing sends this artifact to its servers.</p><p class="share-copy">This uploads this artifact to ht-ml.app with local assets inlined. Without a password, the page is PUBLIC and anyone with the link can open it. With a password, the page is PRIVATE and viewers must supply the password to view.</p><p class="share-note">Do not publish secrets. The Lavish annotation SDK is not included.</p><div class="share-grid"><label class="share-check"><input id="shareGenerate" type="checkbox"><span>Generate a password (makes this page private)</span></label><label>Password (optional)<input id="sharePassword" name="password" type="password" autocomplete="new-password" placeholder="Leave blank for a public page"></label></div><div class="share-status" id="shareStatus" role="status"></div><div class="share-result" id="shareResult" hidden><label id="shareUrlResult">Share URL<div class="share-copy-row"><input id="shareUrl" readonly><button class="share-copy-btn" id="copyShareUrl" type="button">Copy URL</button></div></label><label id="sharePasswordResult" hidden>Password (shared secret)<div class="share-copy-row"><input id="sharePasswordOut" readonly><button class="share-copy-btn" id="copySharePassword" type="button">Copy password</button></div></label><label id="shareSiteIdResult" hidden>Site ID<div class="share-copy-row"><input id="shareSiteId" readonly><button class="share-copy-btn" id="copyShareSiteId" type="button">Copy site ID</button></div></label><label id="shareUpdateKeyResult">Update key (secret)<div class="share-copy-row"><input id="shareUpdateKey" readonly><button class="share-copy-btn" id="copyUpdateKey" type="button">Copy key</button></div></label><p class="share-note" id="shareUpdateKeyNote">Keep the update key private. ht-ml.app returns it once and it is the only way to update this page later; the service has no delete. Republish this page&#39;s HTML with <code>lavish-axi share &lt;file&gt; --site &lt;site id&gt; --update-key &lt;key&gt;</code>, and add <code>--private</code> to also lock it behind a new generated password.</p></div><div class="share-actions"><button class="share-cancel" id="shareCancel" type="button">Cancel</button><button class="button" id="sharePublish" type="submit">Publish</button></div></form></div>
 <div class="ended-overlay layout-gate-overlay" id="layoutGateOverlay"${layoutGateHidden}><div class="ended-card"><div class="ended-title" id="layoutGateTitle">Checking layout.<br>One moment.</div><p class="ended-copy" id="layoutGateCopy">Lavish is waiting for fonts and final geometry before revealing this artifact.</p><button class="button ended-action" id="layoutGateAction" type="button">Show anyway</button><button class="button ended-action layout-gate-bypass" id="layoutGateBypass" type="button" hidden>Show anyway</button></div></div>
 <div class="ended-overlay" id="endedOverlay" hidden><div class="ended-card"><div class="ended-title">Session ended.<br>Return to your agent to continue.</div><p class="ended-copy">${escapeHtml(session.file)}</p></div></div>
 <div class="whiteboard-overlay" id="whiteboardOverlay" hidden><div class="whiteboard-shell"><div class="whiteboard-error" id="whiteboardError" hidden></div><button class="whiteboard-close" id="whiteboardClose" type="button" aria-label="Close whiteboard"><svg width="14" height="14" viewBox="0 0 10 10" fill="none" aria-hidden="true" focusable="false"><path d="M1 1L9 9M9 1L1 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button><iframe id="whiteboardFrame" title="Excalidraw whiteboard" sandbox="allow-scripts allow-popups"></iframe></div></div>

@@ -4,9 +4,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-process.env.LAVISH_AXI_HOST = "127.0.0.1";
-process.env.LAVISH_AXI_LINK_HOST = "127.0.0.1";
-
 import {
   createWhiteboardChannelToken,
   createWhiteboardFrameHtml,
@@ -324,6 +321,11 @@ test("the whiteboard frame page is served with the sandboxed chrome overlay poin
     const framePage = await fetch(`${ctx.base}/whiteboard-frame?key=${ctx.key}`);
     assert.equal(framePage.status, 200);
     assert.equal(framePage.headers.get("cache-control"), "no-store");
+    const directives = (framePage.headers.get("content-security-policy") || "").split(/;\s*/);
+    assert.ok(directives.includes("sandbox allow-scripts allow-popups"));
+    assert.ok(directives.includes(`default-src ${ctx.base} data: blob:`));
+    assert.ok(directives.includes(`connect-src ${ctx.base} data: blob:`));
+    assert.ok(!directives.some((directive) => directive.startsWith("frame-ancestors")));
     assert.match(await framePage.text(), /whiteboard-assets\/whiteboard\.js/);
 
     const chrome = await fetch(`${ctx.base}/session/${ctx.key}`).then((res) => res.text());

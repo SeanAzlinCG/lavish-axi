@@ -47,8 +47,7 @@ SOFTWARE.
 | Comic Shanns    | MIT                                          |
 | Liberation Sans | SIL Open Font License 1.1                    |
 | Lilita One      | SIL Open Font License 1.1                    |
-
-The Xiaolai family (CJK glyphs) is intentionally not vendored; Excalidraw falls back to its CDN or the system font for those glyphs.
+| Xiaolai         | SIL Open Font License 1.1                    |
 
 ## Bundled into `dist/design/` (pre-existing)
 
@@ -56,8 +55,8 @@ The Xiaolai family (CJK glyphs) is intentionally not vendored; Excalidraw falls 
 | ------------------------------------------------- | ------- |
 | `daisyui.css`, `daisyui-themes.css` (daisyUI)     | MIT     |
 | `tailwindcss-browser.js` (`@tailwindcss/browser`) | MIT     |
+| `mermaid.js` (Mermaid 11.12.1)                    | MIT     |
 
-## Pre-publication audit note
+## Local CLI library
 
-Font license attributions above were compiled from each family's upstream project.
-Before any npm publication that changes the vendored font set, re-verify each family's license file upstream (the `@excalidraw/excalidraw` npm package does not ship per-font license files).
+`vendor/axi-sdk-js` contains the CLI, output and hook code from axi-sdk-js 0.1.8, without the updater or Codex feature-flag changes. Copyright (c) 2026 kunchenguid. See `vendor/axi-sdk-js/LICENSE`.

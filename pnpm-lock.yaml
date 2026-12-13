@@ -10,9 +10,9 @@ importers:
       "@tailwindcss/browser":
         specifier: 4.2.4
         version: 4.2.4
-      axi-sdk-js:
-        specifier: ^0.1.8
-        version: 0.1.8
+      "@toon-format/toon":
+        specifier: 2.1.0
+        version: 2.1.0
       chokidar:
         specifier: ^4.0.3
         version: 4.0.3
@@ -925,11 +925,6 @@ packages:
     resolution:
       { integrity: sha512-ik3ZgC9dY/lYVVM++OISsaYDeg1tb0VtP5uL3ouh1koGOaUMDPpbFIei4JkFimWUFPn90sbMNMXQAIVOlnYKJA== }
     engines: { node: ">=10" }
-
-  axi-sdk-js@0.1.8:
-    resolution:
-      { integrity: sha512-N8Qd/9sVBpG8QRVSw0lLevdFuaBfjHHPdcbcj8DCuxr68sA1/c5KCnGEDqO7lI3kt52/bgymCZajmpTqz/rLOw== }
-    engines: { node: ">=20" }
 
   balanced-match@4.0.4:
     resolution:
@@ -2951,10 +2946,6 @@ snapshots:
   aria-hidden@1.2.6:
     dependencies:
       tslib: 2.8.1
-
-  axi-sdk-js@0.1.8:
-    dependencies:
-      "@toon-format/toon": 2.1.0
 
   balanced-match@4.0.4: {}
 

@@ -11,13 +11,13 @@
     "dist",
     "plugin.json",
     "skills/lavish",
-    "lavish-editor-marketing/renders/lavish-editor-marketing.gif",
     "LICENSE",
     "THIRD-PARTY-NOTICES.md",
     "README.md"
   ],
   "scripts": {
     "build": "node scripts/build.js",
+    "build:previews": "esbuild .agents/skills/lavish-design/ui_kits/editor/*.jsx --outdir=dist/previews --format=iife",
     "build:skill": "node scripts/build-skill.js",
     "build:plugin": "node scripts/build-plugin.js",
     "check": "npm run build && npm run lint && npm run format:check && npm run typecheck && npm test && node scripts/build-skill.js --check && node scripts/build-plugin.js --check",
@@ -32,7 +32,7 @@
   },
   "dependencies": {
     "@tailwindcss/browser": "4.2.4",
-    "axi-sdk-js": "^0.1.8",
+    "@toon-format/toon": "2.1.0",
     "chokidar": "^4.0.3",
     "cross-spawn": "7.0.6",
     "daisyui": "^5.5.19",
@@ -76,7 +76,5 @@
     "url": "https://github.com/SeanAzlinCG/lavish-axi/issues"
   },
   "homepage": "https://github.com/SeanAzlinCG/lavish-axi#readme",
-  "publishConfig": {
-    "access": "public"
-  }
+  "private": true
 }
